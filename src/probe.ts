@@ -20,6 +20,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
+import { describeError } from './error-detail.ts'
 import type { WorkBuddyEffort } from './upstream.ts'
 
 /**
@@ -121,7 +122,7 @@ export async function probeModel(options: {
     try {
       return await options.send(effort, controller.signal)
     } catch (error: unknown) {
-      return { status: 0, streamed: false, detail: `transport error: ${String(error)}` }
+      return { status: 0, streamed: false, detail: `transport error: ${describeError(error)}` }
     } finally {
       clearTimeout(timer)
     }

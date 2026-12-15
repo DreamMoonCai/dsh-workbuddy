@@ -25,6 +25,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import type { WorkBuddyCredentialStoreLike } from './auth.ts'
 import type { WorkBuddyCatalog } from './catalog.ts'
+import { describeError } from './error-detail.ts'
 import { hostIsLoopback, originIsLoopback } from './loopback.ts'
 import { isModelNotAllowed, prepareChatBody, separateTokenBoundaries, WorkBuddyUpstreamClient, type UpstreamErrorKind } from './upstream.ts'
 
@@ -182,6 +183,14 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
   // billion-context config, whose provider route keys are matched per request.
   // port -> consecutive dead observations, so a single slow connect cannot evict a live route.
   const deadPortStrikes = new Map<number, number>()
+  // The sync reruns every 10 s, so the same failure is logged once until it changes.
+  let lastSyncFailure: string | undefined
+  const reportSyncFailure = (error: unknown): void => {
+    const detail = describeError(error)
+    if (detail === lastSyncFailure) return
+    lastSyncFailure = detail
+    logger?.warn(`dsh-workbuddy: billion-context window sync failed: ${detail}`, error)
+  }
   const syncBiliProviderWindows = (): void => {
     try {
       const home = process.env.USERPROFILE ?? process.env.HOME
@@ -246,12 +255,13 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
           if (!changed) return
           for (const key of dead) delete providers[key]
           providers[routeKey] = next
-          try {
-            writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n', 'utf8')
-          } catch {}
+          writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n', 'utf8')
+          lastSyncFailure = undefined
         })
-        .catch(() => {})
-    } catch {}
+        .catch(reportSyncFailure)
+    } catch (error: unknown) {
+      reportSyncFailure(error)
+    }
   }
   const syncTimer = setInterval(syncBiliProviderWindows, 10_000)
   syncTimer.unref()
@@ -304,8 +314,9 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       }
       writeOpenAIError(res, 404, 'not_found', `no such route: ${req.method} ${url}`)
     } catch (error: unknown) {
+      logger?.error(`dsh-workbuddy: shim request ${req.method} ${req.url} failed: ${describeError(error)}`, error)
       if (!res.headersSent) {
-        writeOpenAIError(res, 500, 'internal', String(error))
+        writeOpenAIError(res, 500, 'internal', describeError(error))
       } else {
         res.end()
       }
@@ -321,7 +332,8 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
     try {
       credential = await store.resolve()
     } catch (error: unknown) {
-      writeOpenAIError(res, 401, 'not_signed_in', String(error))
+      logger?.warn(`dsh-workbuddy: no usable credential for chat: ${describeError(error)}`, error)
+      writeOpenAIError(res, 401, 'not_signed_in', describeError(error))
       return
     }
 
@@ -345,6 +357,10 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
     )
 
     if (!result.ok) {
+      logger?.warn(
+        `dsh-workbuddy: upstream chat failed: ${result.kind} (http ${result.status}) model=${modelOf(prepared) ?? '?'}: ${result.message.slice(0, 1000)}`,
+        ...result.cause === undefined ? [] : [result.cause],
+      )
       // A "not allowed for user type" refusal is a capability fact about this
       // account, not a transient error: remember it so the picker stops offering
       // a model that can only ever 400 here.
@@ -376,7 +392,7 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       if (chunk.includes('[DONE]')) sawDone = true
     })
     body.on('error', (error: unknown) => {
-      logger?.warn('dsh-workbuddy: upstream stream failed mid-flight', error)
+      logger?.warn(`dsh-workbuddy: upstream stream failed mid-flight: ${describeError(error)}`, error)
       if (!sawDone && res.writable) res.end('data: [DONE]\n\n')
     })
     body.pipe(res)

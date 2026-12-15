@@ -31,6 +31,7 @@ import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { normalizeAccountEdition, type WorkBuddyCredential } from './auth.ts'
 import { SESSION_EXPIRED_MESSAGE, isSessionRevoked } from './display.ts'
+import { describeError } from './error-detail.ts'
 import { rewriteFingerprintsInContent } from './fingerprints.ts'
 import type { WorkBuddyAccountEdition } from './status-paths.ts'
 import type { ProbeAttempt } from './probe.ts'
@@ -157,7 +158,14 @@ export interface WorkBuddyRefreshOutcome {
 /** Chat answer: either a live SSE response or a classified failure. */
 export type WorkBuddyChatResult =
   | { ok: true; response: Response }
-  | { ok: false; status: number; kind: UpstreamErrorKind; message: string }
+  | {
+    ok: false
+    status: number
+    kind: UpstreamErrorKind
+    message: string
+    /** The thrown value behind a transport failure (`status: 0`), kept for the log. */
+    cause?: unknown
+  }
 
 const CN_CHAT_BASE = 'https://copilot.tencent.com'
 const CN_BILLING_BASE = 'https://www.codebuddy.cn'
@@ -857,7 +865,7 @@ export class WorkBuddyUpstreamClient {
         ...signal === undefined ? {} : { signal },
       })
     } catch (error: unknown) {
-      return { ok: false, status: 0, kind: 'server', message: `transport error: ${String(error)}` }
+      return { ok: false, status: 0, kind: 'server', message: `transport error: ${describeError(error)}`, cause: error }
     }
     if (response.ok) return { ok: true, response }
     const text = (await response.text()).slice(0, ERROR_BODY_LIMIT)
@@ -1248,7 +1256,7 @@ export class WorkBuddyUpstreamClient {
         signal,
       })
     } catch (error: unknown) {
-      return { status: 0, streamed: false, detail: `transport error: ${String(error)}` }
+      return { status: 0, streamed: false, detail: `transport error: ${describeError(error)}` }
     }
 
     if (!response.ok) {

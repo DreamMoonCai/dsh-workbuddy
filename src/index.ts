@@ -42,6 +42,7 @@ import { clearHostHeartbeat, writeHostHeartbeat } from './host-heartbeat.ts'
 import { readWorkBuddySettings, sanitizeSavedConfig, writeWorkBuddySettings } from './settings-file.ts'
 import { WORKBUDDY_VERSION } from './version.ts'
 import { SESSION_EXPIRED_MESSAGE, type CheckinFailure } from './display.ts'
+import { describeError } from './error-detail.ts'
 
 export {
   WORKBUDDY_PROVIDER,
@@ -444,8 +445,9 @@ export function apply(ctx: Context, config: Config): void {
       // the card shows what actually landed.
       try {
         checkinStates.set(accountId, await client.fetchCheckinStatus(credential))
-      } catch {
+      } catch (error: unknown) {
         // The reward is claimed either way; a failed re-read only costs precision.
+        ctx.logger.warn(`dsh-workbuddy: check-in status re-read failed: ${describeError(error)}`, error)
       }
       checkinErrors.delete(accountId)
       cnStore.clearSessionDead(accountId)
@@ -476,7 +478,8 @@ export function apply(ctx: Context, config: Config): void {
     try {
       const claimedToday = await fetchGrowthRewardToday(credential, today())
       return claimedToday === undefined ? growth : { ...growth, claimedToday }
-    } catch {
+    } catch (error: unknown) {
+      ctx.logger.warn(`dsh-workbuddy: growth reward records read failed: ${describeError(error)}`, error)
       return growth
     }
   }
@@ -501,8 +504,9 @@ export function apply(ctx: Context, config: Config): void {
       // honest answer when the read itself did not work.
       try {
         growthStates.set(accountId, await readGrowth(credential))
-      } catch {
+      } catch (error: unknown) {
         // The trip result above is the real outcome; this only refreshes the label.
+        ctx.logger.warn(`dsh-workbuddy: growth state re-read failed: ${describeError(error)}`, error)
       }
       return result
     } catch (error: unknown) {
@@ -548,9 +552,10 @@ export function apply(ctx: Context, config: Config): void {
         // read the target is unknown and the sweep would report nothing.
         await delay(GROWTH_SETTLE_MS)
         tasks = await fetchGrowthTasks(credential)
-      } catch {
+      } catch (error: unknown) {
         // Accepting failed: fall through with the old list, which at worst means
         // the tasks stay unaccepted and the next sweep retries.
+        ctx.logger.warn(`dsh-workbuddy: accepting growth tasks failed: ${describeError(error)}`, error)
       }
     }
 
@@ -578,7 +583,8 @@ export function apply(ctx: Context, config: Config): void {
       for (let index = task.current; index < task.target; index += 1) {
         try {
           await reportGrowthEvents(credential, [buildGrowthEvent(uid, spec.kind, index)])
-        } catch {
+        } catch (error: unknown) {
+          ctx.logger.warn(`dsh-workbuddy: reporting growth events for ${task.code} failed: ${describeError(error)}`, error)
           break
         }
         if (index + 1 < task.target) await delay(GROWTH_REPORT_GAP_MS)
@@ -593,8 +599,9 @@ export function apply(ctx: Context, config: Config): void {
           outstanding -= 1
           if (result.credit !== undefined) claimed += result.credit
         }
-      } catch {
+      } catch (error: unknown) {
         // Transport failure on the claim; left outstanding for the next sweep.
+        ctx.logger.warn(`dsh-workbuddy: claiming growth task ${task.code} failed: ${describeError(error)}`, error)
       }
       // A refused claim stays outstanding on purpose: it usually means the
       // upstream has not settled yet, and the next sweep picks it up.
@@ -794,8 +801,9 @@ export function apply(ctx: Context, config: Config): void {
         void syncProviderRows()
         try {
           targetCatalog.setUpstream(await client.fetchModels(result.auth))
-        } catch {
+        } catch (error: unknown) {
           // Static fallback catalog remains until the next successful fetch.
+          ctx.logger.warn(`dsh-workbuddy: model catalog fetch after sign-in failed: ${describeError(error)}`, error)
         }
         refreshModels()
         void refreshCredits()
@@ -821,8 +829,9 @@ export function apply(ctx: Context, config: Config): void {
         try {
           const credential = await storeFor(region).resolveFor(accountId)
           catalogFor(region).setUpstream(await client.fetchModels(credential))
-        } catch {
+        } catch (error: unknown) {
           // Account selection itself remains successful even when the catalog is offline.
+          ctx.logger.warn(`dsh-workbuddy: model catalog fetch after account switch failed: ${describeError(error)}`, error)
         }
         refreshModels()
         void refreshCredits()
@@ -835,8 +844,9 @@ export function apply(ctx: Context, config: Config): void {
         try {
           const credential = await target.resolve()
           catalogFor(region).setUpstream(await client.fetchModels(credential))
-        } catch {
+        } catch (error: unknown) {
           // Removing an account remains successful even when the replacement catalog is offline.
+          ctx.logger.warn(`dsh-workbuddy: model catalog fetch after account removal failed: ${describeError(error)}`, error)
         }
         refreshModels()
         void refreshCredits()

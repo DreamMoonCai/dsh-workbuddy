@@ -679,6 +679,8 @@ type WorkBuddyChatResult = {
   status: number;
   kind: UpstreamErrorKind;
   message: string;
+  /** The thrown value behind a transport failure (`status: 0`), kept for the log. */
+  cause?: unknown;
 };
 declare function normalizeCredits(credits: string | undefined): string | undefined;
 /**

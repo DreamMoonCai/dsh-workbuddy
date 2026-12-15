@@ -57,6 +57,20 @@ describe('chat headers', () => {
     expect(result.ok).toBe(true)
     expect(seen[0]?.get('agent-session-id')).toBe('session-42')
   })
+
+  it('keeps the transport cause on a failed fetch', async () => {
+    const cause = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:7890'), { code: 'ECONNREFUSED' })
+    const thrown = new TypeError('fetch failed', { cause })
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(thrown)
+
+    const result = await new WorkBuddyUpstreamClient().chatStream(credential, '{}')
+
+    expect(result.ok).toBe(false)
+    if (result.ok) return
+    expect(result.status).toBe(0)
+    expect(result.message).toContain('fetch failed <- Error: connect ECONNREFUSED 127.0.0.1:7890 (code=ECONNREFUSED)')
+    expect(result.cause).toBe(thrown)
+  })
 })
 
 describe('fetchModels', () => {
