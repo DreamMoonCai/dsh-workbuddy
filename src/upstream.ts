@@ -28,12 +28,26 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { createRequire } from 'node:module'
 import { normalizeAccountEdition, type WorkBuddyCredential } from './auth.ts'
 import { SESSION_EXPIRED_MESSAGE, isSessionRevoked } from './display.ts'
 import { rewriteFingerprintsInContent } from './fingerprints.ts'
 import type { WorkBuddyAccountEdition } from './status-paths.ts'
 import type { ProbeAttempt } from './probe.ts'
 import { PROBE_MAX_TOKENS, PROBE_PROMPT } from './probe.ts'
+
+/**
+ * Use the profile-installed undici when it is available; fall back to the
+ * runtime's global fetch otherwise. WorkBuddy chat streams run through undici
+ * so the connection behaves the same in the desktop host and plain Node.
+ */
+const undiciFetch: typeof fetch | undefined = (() => {
+  try {
+    return (createRequire(import.meta.url)('undici') as { fetch: typeof fetch }).fetch
+  } catch {
+    return undefined
+  }
+})()
 
 /** WorkBuddy region selected by the credential's login domain. */
 export type WorkBuddyRegion = 'cn' | 'global'
@@ -828,12 +842,17 @@ export class WorkBuddyUpstreamClient {
     credential: WorkBuddyCredential,
     bodyJson: string,
     signal?: AbortSignal,
+    sessionId?: string,
   ): Promise<WorkBuddyChatResult> {
     let response: Response
     try {
-      response = await fetch(`${chatBase(credential)}/v2/chat/completions`, {
+      response = await (undiciFetch ?? fetch)(`${chatBase(credential)}/v2/chat/completions`, {
         method: 'POST',
-        headers: { ...chatHeaders(credential), 'Authorization': `Bearer ${credential.accessToken}` },
+        headers: {
+          ...chatHeaders(credential),
+          'Authorization': `Bearer ${credential.accessToken}`,
+          ...(sessionId !== undefined && sessionId.length > 0 ? { 'agent-session-id': sessionId } : {}),
+        },
         body: bodyJson,
         ...signal === undefined ? {} : { signal },
       })

@@ -776,7 +776,7 @@ declare function separateTokenBoundaries(source: string): string;
  */
 declare class WorkBuddyUpstreamClient {
   /** POST the chat endpoint; a successful answer is the raw SSE response. */
-  chatStream(credential: WorkBuddyCredential, bodyJson: string, signal?: AbortSignal): Promise<WorkBuddyChatResult>;
+  chatStream(credential: WorkBuddyCredential, bodyJson: string, signal?: AbortSignal, sessionId?: string): Promise<WorkBuddyChatResult>;
   /** POST the token-refresh endpoint; the caller merges the outcome. */
   refreshToken(credential: WorkBuddyCredential): Promise<WorkBuddyRefreshOutcome>;
   /** POST the official CLI login start; returns the browser `authUrl`. */

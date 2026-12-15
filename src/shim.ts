@@ -18,7 +18,10 @@
  */
 
 import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { connect } from 'node:net'
+import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import type { WorkBuddyCredentialStoreLike } from './auth.ts'
 import type { WorkBuddyCatalog } from './catalog.ts'
@@ -175,6 +178,84 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
 
   server.listen(0, '127.0.0.1')
 
+  // Publish the port actually bound and this region's model windows into the
+  // billion-context config, whose provider route keys are matched per request.
+  // port -> consecutive dead observations, so a single slow connect cannot evict a live route.
+  const deadPortStrikes = new Map<number, number>()
+  const syncBiliProviderWindows = (): void => {
+    try {
+      const home = process.env.USERPROFILE ?? process.env.HOME
+      if (home === undefined || home === '') return
+      const address = server.address()
+      if (address === null || typeof address === 'string') return
+      const models: Record<string, { context: number; output?: number }> = {}
+      for (const model of catalog.all()) {
+        if (model === undefined || typeof model.id !== 'string' || typeof model.contextWindow !== 'number' || model.contextWindow <= 0) continue
+        const row: { context: number; output?: number } = { context: Math.floor(model.contextWindow) }
+        if (typeof model.maxTokens === 'number' && model.maxTokens > 0) row.output = Math.floor(model.maxTokens)
+        models[model.id] = row
+      }
+      if (Object.keys(models).length === 0) return
+      const configPath = join(home, '.config', 'billion-context', 'billion-context.json')
+      if (!existsSync(configPath)) return
+      const parsed: unknown = JSON.parse(readFileSync(configPath, 'utf8'))
+      if (parsed === null || typeof parsed !== 'object') return
+      const config = parsed as { providers?: Record<string, unknown> }
+      config.providers = config.providers ?? {}
+      const providers = config.providers
+      const routeKey = `http://127.0.0.1:${address.port}/v1`
+      const next = { models }
+      // Drop routes published by shim instances that no longer exist: this call owns
+      // exactly one live loopback port, so any other `127.0.0.1:<port>/v1` entry whose
+      // port is dead is a leftover from an earlier launch and would only ever be a
+      // route miss.
+      const alive = (port: number): Promise<boolean> => new Promise(resolveAlive => {
+        const socket = connect({ host: '127.0.0.1', port })
+        const settle = (value: boolean): void => {
+          socket.removeAllListeners()
+          socket.destroy()
+          resolveAlive(value)
+        }
+        socket.setTimeout(750, () => settle(false))
+        socket.once('connect', () => settle(true))
+        socket.once('error', () => settle(false))
+      })
+      const stale: { key: string; port: number }[] = []
+      for (const key of Object.keys(providers)) {
+        if (key === routeKey) continue
+        const match = /^http:\/\/127\.0\.0\.1:(\d+)\/v1$/.exec(key)
+        if (match === null) continue
+        stale.push({ key, port: Number(match[1]) })
+      }
+      // Two consecutive dead observations before deleting: a live shim under load can
+      // miss one 750 ms connect, and deleting it would open a route-miss window until
+      // its owner republishes.
+      void Promise.all(stale.map(async entry => ({ ...entry, live: await alive(entry.port) })))
+        .then(results => {
+          const dead: string[] = []
+          for (const entry of results) {
+            if (entry.live) {
+              deadPortStrikes.delete(entry.port)
+              continue
+            }
+            const strikes = (deadPortStrikes.get(entry.port) ?? 0) + 1
+            if (strikes >= 2) dead.push(entry.key)
+            else deadPortStrikes.set(entry.port, strikes)
+          }
+          const changed = dead.length > 0 || JSON.stringify(providers[routeKey]) !== JSON.stringify(next)
+          if (!changed) return
+          for (const key of dead) delete providers[key]
+          providers[routeKey] = next
+          try {
+            writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n', 'utf8')
+          } catch {}
+        })
+        .catch(() => {})
+    } catch {}
+  }
+  const syncTimer = setInterval(syncBiliProviderWindows, 10_000)
+  syncTimer.unref()
+
   const baseUrl = (): string => {
     const address = server.address()
     if (address === null || typeof address === 'string') {
@@ -255,7 +336,13 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
 
     const controller = new AbortController()
     req.on('close', () => controller.abort())
-    const result = await client.chatStream(credential, forwarded, controller.signal)
+    const sessionId = req.headers['agent-session-id']
+    const result = await client.chatStream(
+      credential,
+      forwarded,
+      controller.signal,
+      typeof sessionId === 'string' && sessionId.length > 0 ? sessionId : undefined,
+    )
 
     if (!result.ok) {
       // A "not allowed for user type" refusal is a capability fact about this
@@ -300,6 +387,7 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
     baseUrl,
     token: () => SHARED_SECRET,
     close: () => new Promise<void>((resolve, reject) => {
+      clearInterval(syncTimer)
       server.close(() => resolve())
       server.closeAllConnections()
       server.once('error', reject)

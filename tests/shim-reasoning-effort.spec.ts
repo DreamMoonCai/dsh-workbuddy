@@ -122,6 +122,46 @@ describe('shim reasoning effort fallback', () => {
     expect(forwarded['reasoning_effort']).toBe('high')
   })
 
+  it('forwards the agent session id header to the upstream client', async () => {
+    const catalog = new WorkBuddyCatalog({ scope: 'all' })
+    catalog.setUpstream([onlyReasoningRow])
+    let seenSessionId: string | undefined
+    shim = createWorkBuddyShim({
+      store: {
+        current: async () => credential,
+        resolve: async () => credential,
+        status: async () => ({ state: 'signed-in' }),
+        importCredential: async (value: WorkBuddyCredential) => value,
+        logout: async () => {},
+      },
+      client: {
+        chatStream: async (_credential, _bodyJson: string, _signal?: AbortSignal, sessionId?: string) => {
+          seenSessionId = sessionId
+          return {
+            ok: true,
+            response: new Response('data: [DONE]\n\n', {
+              status: 200,
+              headers: { 'content-type': 'text/event-stream' },
+            }),
+          }
+        },
+      },
+      catalog,
+    })
+    await shim.ready
+    const res = await fetch(`${shim.baseUrl()}/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${shim.token()}`,
+        'agent-session-id': 'session-42',
+      },
+      body: JSON.stringify(baseBody),
+    })
+    await res.text()
+    expect(seenSessionId).toBe('session-42')
+  })
+
   it('leaves a row without a fixed effort untouched', async () => {
     const catalog = new WorkBuddyCatalog({ scope: 'all' })
     catalog.setUpstream([

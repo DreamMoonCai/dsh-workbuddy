@@ -17,7 +17,7 @@ import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completio
 import { resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import type { LlmModelInfo, LlmResolvedModelInfo } from '@deepseek-ai/dsh-llm'
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
-import type { ResolvedPiAiProviderProfile } from '@deepseek-ai/dsh-llm-pi-ai'
+import type { PiAiRequestHeaderContext, ResolvedPiAiProviderProfile } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import type { WorkBuddyCatalog, WorkBuddyModelInfo } from './catalog.ts'
 import type { WorkBuddyCredentialStoreLike } from './auth.ts'
@@ -308,6 +308,13 @@ export function createWorkBuddyAdapter(options: WorkBuddyAdapterOptions): WorkBu
   const adapter = new WorkBuddyPiAiAdapter(catalog, {
     profiles: () => profiles,
     resolveApiKey: async () => shim.token(),
+    // pi-ai resolves the owning Session id before it builds the request headers;
+    // without a prepareHeaders hook the id stays in the host and downstream hops
+    // (the shim and WorkBuddy) see an anonymous caller.
+    prepareHeaders: (request: PiAiRequestHeaderContext, headers: Headers) => {
+      if (request.sessionId !== undefined) headers.set('agent-session-id', String(request.sessionId))
+      return headers
+    },
     ...resolveAttachments === undefined ? {} : { resolveAttachments },
     auth: {
       credentials: {

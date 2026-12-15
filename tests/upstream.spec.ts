@@ -39,6 +39,24 @@ describe('chat headers', () => {
       expect(headers?.get(name) ?? '').toMatch(/^[0-9a-f]{32}$/u)
     }
   })
+
+  it('forwards the DSH session id as agent-session-id', async () => {
+    const seen: Headers[] = []
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      seen.push(new Headers(init?.headers))
+      return new Response('data: [DONE]\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    })
+
+    const result = await new WorkBuddyUpstreamClient().chatStream(
+      credential,
+      JSON.stringify({ model: 'deepseek-v4.1-flash', stream: true, messages: [] }),
+      undefined,
+      'session-42',
+    )
+
+    expect(result.ok).toBe(true)
+    expect(seen[0]?.get('agent-session-id')).toBe('session-42')
+  })
 })
 
 describe('fetchModels', () => {
