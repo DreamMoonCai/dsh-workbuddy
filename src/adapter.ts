@@ -232,13 +232,12 @@ function toPiModel(
 export function requestImageByteBudget(profile: {
   maxRequestImageBytes?: number | undefined
   requestImageBudgetCount?: number | undefined
-  requestImageMaxBytes?: number | undefined
   maxImageBytes?: number | undefined
 }): number {
   const allocatedBytes = Math.floor(
     (profile.maxRequestImageBytes as number) / (profile.requestImageBudgetCount as number) / 4,
   ) * 3
-  return Math.min(allocatedBytes, profile.requestImageMaxBytes ?? profile.maxImageBytes ?? 1_048_576)
+  return Math.min(allocatedBytes, profile.maxImageBytes ?? 1_048_576)
 }
 
 /**
@@ -301,7 +300,7 @@ export function createWorkBuddyAdapter(options: WorkBuddyAdapterOptions): WorkBu
     piProvider: provider,
     modelErrors: new Map<string, string>(),
     requestImagePixelBudget: 4_194_304,
-    requestImageMaxBytes: 1_048_576,
+    maxImageBytes: 1_048_576,
   } as ResolvedPiAiProviderProfile
 
   let profiles = new Map<string, ResolvedPiAiProviderProfile>([[providerId, profile]])

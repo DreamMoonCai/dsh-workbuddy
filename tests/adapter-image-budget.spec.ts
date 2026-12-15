@@ -7,7 +7,7 @@ describe('requestImageByteBudget', () => {
     const budget = requestImageByteBudget({
       maxRequestImageBytes: 20_971_520,
       requestImageBudgetCount: 20,
-      requestImageMaxBytes: 1_048_576,
+      maxImageBytes: 1_048_576,
     })
 
     expect(budget).toBe(786_432)
@@ -17,7 +17,7 @@ describe('requestImageByteBudget', () => {
   it('exposes the missing-divisor regression as NaN', () => {
     const budget = requestImageByteBudget({
       maxRequestImageBytes: 20_971_520,
-      requestImageMaxBytes: 1_048_576,
+      maxImageBytes: 1_048_576,
     })
 
     expect(Number.isNaN(budget)).toBe(true)

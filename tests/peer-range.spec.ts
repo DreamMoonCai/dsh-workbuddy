@@ -21,27 +21,27 @@ describe('dsh version ranges', () => {
     }
   })
 
-  it('admits every 0.2.x release, prerelease or not', () => {
-    for (const version of ['0.2.0-rc.2', '0.2.0', '0.2.1-rc.1', '0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1', '0.2.2', '0.2.9']) {
+  it('admits every 0.3.x release from 0.3.0-rc.2, prerelease or not', () => {
+    for (const version of ['0.3.0-rc.2', '0.3.0-rc.3', '0.3.0', '0.3.1', '0.3.9']) {
       expect(satisfies(version, DSH_RANGE), version).toBe(true)
     }
   })
 
-  it('still refuses a version below the floor or past the 0.3 line', () => {
-    for (const version of ['0.1.7', '0.2.0-rc.1', '0.3.0-rc.1', '0.3.0']) {
+  it('refuses a version below the floor or past the 0.3 line', () => {
+    for (const version of ['0.1.7', '0.2.0-rc.2', '0.2.9', '0.3.0-rc.1', '0.4.0-rc.1', '0.4.0']) {
       expect(satisfies(version, DSH_RANGE), version).toBe(false)
     }
   })
 
   it('judges every version identically with and without includePrerelease', () => {
-    // This is the regression the explicit `||` branch exists to prevent: `^0.2.0-rc.2`
-    // admits 0.2.1-rc.3 only under DSH's includePrerelease gate, so plain `npm install`
-    // resolved it as unsatisfiable and raised ERESOLVE.
-    const naiveCaret = '^0.2.0-rc.2'
-    expect(satisfies('0.2.1-rc.3', naiveCaret)).toBe(false)
-    expect(satisfies('0.2.1-rc.3', naiveCaret, true)).toBe(true)
+    // A bare caret over the prerelease floor admits later 0.3.x prereleases only
+    // under DSH's includePrerelease gate; the explicit comparator range avoids that
+    // split so npm and the DSH loader agree.
+    const naiveCaret = '^0.3.0-rc.2'
+    expect(satisfies('0.3.1-rc.3', naiveCaret)).toBe(false)
+    expect(satisfies('0.3.1-rc.3', naiveCaret, true)).toBe(true)
 
-    const versions = ['0.1.7', '0.2.0-rc.1', '0.2.0-rc.2', '0.2.0', '0.2.1-rc.1', '0.2.1-rc.3', '0.2.1', '0.2.2', '0.2.9', '0.3.0-rc.1', '0.3.0']
+    const versions = ['0.1.7', '0.2.0-rc.1', '0.2.0-rc.2', '0.2.0', '0.2.9', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0', '0.3.1', '0.3.9', '0.4.0-rc.1', '0.4.0']
     for (const version of versions) {
       expect(satisfies(version, DSH_RANGE), version)
         .toBe(satisfies(version, DSH_RANGE, true))
@@ -56,6 +56,7 @@ describe('pi-ai version range', () => {
     expect(satisfies('0.87.1', range())).toBe(true)
     expect(satisfies('1.1.0', range())).toBe(true)
     expect(satisfies('1.2.0', range())).toBe(true)
+    expect(satisfies('1.9.0', range())).toBe(true)
   })
 
   it('refuses a 2.x rework and anything below what the adapter was built on', () => {
