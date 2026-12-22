@@ -28,8 +28,10 @@ import { basename, dirname, join } from 'node:path'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import type { WorkBuddyCredits, WorkBuddyRefreshOutcome, WorkBuddyRegion } from './upstream.ts'
-import { SESSION_EXPIRED_MESSAGE } from './display.ts'
-import type { WorkBuddyAccountEdition } from './status-paths.ts'
+import { SESSION_EXPIRED_MESSAGE, spendableCreditPackages } from './display.ts'
+import { forgetLimits, readLimitFile, recordLimit, removeLimitFile, writeLimitFile } from './limit-store.ts'
+import { forgetDailyCredits, localDayKey, readDailyCreditFile, recordDailyCredit, removeDailyCreditFile, writeDailyCreditFile, type DailyCreditHigh } from './daily-credits.ts'
+import type { WorkBuddyAccountEdition, WorkBuddyComposerQuota, WorkBuddyLimitKind, WorkBuddyLimitObservation } from './status-paths.ts'
 
 export type { WorkBuddyAccountEdition } from './status-paths.ts'
 
@@ -68,6 +70,10 @@ export interface WorkBuddyStoreOptions {
   ownPath?: string
   /** Region used by the account-aware store; the legacy store defaults global. */
   region?: WorkBuddyRegion
+  /** Explicit limit-file path, defaulting to `<ownPath>.limits.json`. */
+  limitsPath?: string
+  /** Explicit daily credit high-water file, defaulting to `<ownPath>.daily-credits.json`. */
+  dailyCreditsPath?: string
   /** Performs the upstream token refresh. */
   refresh: (credential: WorkBuddyCredential) => Promise<WorkBuddyRefreshOutcome>
   /** Refresh this long before actual expiry; default five minutes. */
@@ -80,6 +86,10 @@ export const WORKBUDDY_AUTH_FILENAME = '.workbuddy-ai-auth.json'
 export const WORKBUDDY_CN_AUTH_FILENAME = '.workbuddy-cn-auth.json'
 /** Sidecar holding additional account identities; the legacy primary stays compatible. */
 export const WORKBUDDY_ACCOUNTS_SUFFIX = '.accounts.json'
+/** Sidecar holding per-model limit observations for this region's accounts. */
+export const WORKBUDDY_LIMITS_SUFFIX = '.limits.json'
+/** Sidecar holding per-account, per-day spendable credit high-water marks. */
+export const WORKBUDDY_DAILY_CREDITS_SUFFIX = '.daily-credits.json'
 
 /** Env variable that overrides the desktop auth-file location. */
 export const WORKBUDDY_AUTH_FILE_ENV = 'WORKBUDDY_AUTH_FILE'
@@ -472,6 +482,12 @@ export interface WorkBuddyCredentialStoreLike {
   status(): Promise<WorkBuddyAuthStatus>
   importCredential(credential: WorkBuddyCredential): Promise<WorkBuddyCredential>
   logout(): Promise<void>
+  /** Account-aware stores expose whitelist failover; the legacy single-account store does not. */
+  selectedId?(): string | undefined
+  backupCandidates?(): Promise<readonly string[]>
+  resolveFor?(accountId: string): Promise<WorkBuddyCredential>
+  findBackupFor?(model: string, now: number, trigger?: WorkBuddyLimitKind): Promise<string | undefined>
+  select?(accountId: string): Promise<void>
 }
 
 /**
@@ -701,6 +717,8 @@ export interface WorkBuddyAccountSummary {
   expiresAtMs: number
   selected: boolean
   checkinEnabled: boolean
+  /** Marked as an automatic fallback for this region's daily model limits. */
+  backup: boolean
 }
 
 export interface WorkBuddyCreditSnapshot {
@@ -714,6 +732,8 @@ interface AccountRecord {
   credential: WorkBuddyCredential
   note?: string
   checkinEnabled: boolean
+  /** Eligible to take over automatically when the selected account is out. */
+  backup: boolean
 }
 
 interface AccountsDocument {
@@ -742,6 +762,12 @@ function accountIdForUid(region: WorkBuddyRegion, uid: string): string {
 function accountIdFor(region: WorkBuddyRegion, credential: WorkBuddyCredential): string {
   if (credential.uid.trim() !== '') return accountIdForUid(region, credential.uid.trim())
   return accountIdForUid(region, `${credential.domain}:${credential.accessToken}`)
+}
+
+/** Spendable total as the card shows it: positive, unexpired packs summed; `total` < 0 means unlimited. */
+function spendableTotal(credits: WorkBuddyCredits): number {
+  if (credits.total < 0 || credits.accounts.length === 0) return credits.total
+  return spendableCreditPackages(credits.accounts).reduce((sum, pack) => sum + pack.remain, 0)
 }
 
 function parseStoredCredential(value: unknown): WorkBuddyCredential | undefined {
@@ -782,6 +808,13 @@ export class WorkBuddyAccountStore implements WorkBuddyCredentialStoreLike {
   private inflight = new Map<string, Promise<WorkBuddyCredential>>()
   private creditSnapshots = new Map<string, WorkBuddyCreditSnapshot>()
   private creditInflight = new Map<string, Promise<void>>()
+  private modelLimits = new Map<string, Map<string, WorkBuddyLimitObservation>>()
+  /** Lazily loaded from disk on first use, then kept in memory and written back. */
+  private limitsLoaded = false
+  private limitsPathOverride: string | undefined
+  private dailyCredits = new Map<string, DailyCreditHigh>()
+  private dailyCreditsLoaded = false
+  private dailyCreditsPathOverride: string | undefined
   /**
    * Accounts whose Keycloak session the upstream revoked.
    *
@@ -800,6 +833,10 @@ export class WorkBuddyAccountStore implements WorkBuddyCredentialStoreLike {
     this.accountOwnPath = options.ownPath ?? workBuddyRegionOwnAuthPath(this.region)
     this.accountsPath = `${this.accountOwnPath}${WORKBUDDY_ACCOUNTS_SUFFIX}`
     this.desktopPathOverride = options.desktopPath
+    // Beside the account file it describes, so a store pointed at a scratch
+    // directory can never write into the real profile.
+    this.limitsPathOverride = options.limitsPath ?? `${this.accountOwnPath}${WORKBUDDY_LIMITS_SUFFIX}`
+    this.dailyCreditsPathOverride = options.dailyCreditsPath ?? `${this.accountOwnPath}${WORKBUDDY_DAILY_CREDITS_SUFFIX}`
   }
 
   accountRegion(): WorkBuddyRegion { return this.region }
@@ -834,7 +871,6 @@ export class WorkBuddyAccountStore implements WorkBuddyCredentialStoreLike {
   }
 
   private async readAccounts(): Promise<AccountRecord[]> {
-    if (this.records !== undefined) return this.records
     const records = new Map<string, AccountRecord>()
     try {
       const parsed: unknown = JSON.parse(await readFile(this.accountsPath, 'utf8'))
@@ -850,12 +886,16 @@ export class WorkBuddyAccountStore implements WorkBuddyCredentialStoreLike {
             const id = typeof wrapped['id'] === 'string' && wrapped['id'] !== ''
               ? wrapped['id'] : accountIdFor(this.region, credential)
             const note = normalizeAccountNote(wrapped['note'])
+             const kept = this.records?.find(record => record.id === id)
              records.set(id, {
-               id,
-               credential,
-               ...note === undefined ? {} : { note },
-               checkinEnabled: wrapped['checkinEnabled'] === true,
-             })
+                id,
+                credential,
+                ...note === undefined ? {} : { note },
+                checkinEnabled: wrapped['checkinEnabled'] === true,
+                // The live in-memory value wins (a toggle just happened); the
+                // file carries the whitelist so it survives a restart.
+                backup: kept?.backup ?? wrapped['backup'] === true,
+              })
           }
           if (typeof doc['selectedAccountId'] === 'string') this.selectedAccountId = doc['selectedAccountId']
         }
@@ -868,7 +908,7 @@ export class WorkBuddyAccountStore implements WorkBuddyCredentialStoreLike {
       const id = accountIdFor(this.region, primary)
       const existing = records.get(id)
       records.set(id, existing === undefined
-        ? { id, credential: primary, checkinEnabled: false }
+        ? { id, credential: primary, checkinEnabled: false, backup: false }
         : { ...existing, credential: mergeAccountEdition(existing.credential, primary) })
       if (this.selectedAccountId === undefined) this.selectedAccountId = id
     }
@@ -877,7 +917,7 @@ export class WorkBuddyAccountStore implements WorkBuddyCredentialStoreLike {
       const id = accountIdFor(this.region, desktop)
       const existing = records.get(id)
       records.set(id, existing === undefined
-        ? { id, credential: desktop, checkinEnabled: false }
+        ? { id, credential: desktop, checkinEnabled: false, backup: false }
         : { ...existing, credential: mergeAccountEdition(existing.credential, desktop) })
       if (this.selectedAccountId === undefined) this.selectedAccountId = id
     }
@@ -986,7 +1026,78 @@ export class WorkBuddyAccountStore implements WorkBuddyCredentialStoreLike {
       expiresAtMs: record.credential.expiresAtMs,
       selected: record.id === this.selectedAccountId,
       checkinEnabled: record.checkinEnabled,
+      backup: record.backup,
     }))
+  }
+
+  /** Mark one account as an automatic fallback and write the whitelist to disk. */
+  async setBackup(accountId: string, backup: boolean): Promise<void> {
+    const records = await this.readAccounts()
+    const record = records.find(item => item.id === accountId)
+    if (record === undefined) throw new Error('workbuddy-ai: account not found')
+    record.backup = backup
+    await this.persist()
+  }
+
+  /** Whitelisted accounts, in storage order, excluding the selected one. */
+  async backupCandidates(): Promise<readonly string[]> {
+    const records = await this.readAccounts()
+    return records.filter(record => record.backup && record.id !== this.selectedAccountId).map(record => record.id)
+  }
+
+  /**
+   * The first whitelisted account that is not currently out of `model`.
+   *
+   * An account counts as available only when it has no active record that would
+   * block it for this trigger. A daily model limit or a busy model blocks on
+   * that same model; exhausted credits are account-wide, so such an account is
+   * skipped for any trigger. A record without a reset time is treated as still
+   * in force: switching onto an account that is itself out only turns one
+   * failure into another.
+   */
+  async findBackupFor(
+    model: string,
+    now: number,
+    trigger: WorkBuddyLimitKind = 'daily_model',
+    options?: { exclude?: readonly string[]; forSeamlessRetry?: boolean },
+  ): Promise<string | undefined> {
+    await this.ensureLimits()
+    const blocking: readonly WorkBuddyLimitKind[] = trigger === 'credits_exhausted'
+      ? ['daily_model', 'model_busy', 'credits_exhausted']
+      : ['daily_model', 'model_busy']
+    for (const accountId of await this.backupCandidates()) {
+      if (options?.exclude?.includes(accountId) === true) continue
+      if (this.sessionDead.has(accountId)) continue
+      if (blocking.some(kind => this.hasActiveLimit(accountId, model, now, kind))) continue
+      // Credits are account-wide: an account that ran out on any model is out.
+      if (trigger === 'credits_exhausted' && this.hasAnyActiveCreditExhaustion(accountId, now)) continue
+      // A seamless retry must not land on an account whose last known balance
+      // is already zero (for example a zero-credit account that has not yet
+      // refused anything).
+      if (options?.forSeamlessRetry === true && trigger !== 'credits_exhausted') {
+        const snapshot = this.creditSnapshots.get(accountId)
+        if (snapshot?.credits !== undefined && snapshot.credits.total >= 0 && spendableTotal(snapshot.credits) <= 0) continue
+      }
+      return accountId
+    }
+    return undefined
+  }
+
+  private activeLimit(accountId: string, model: string, now: number, kinds: readonly WorkBuddyLimitKind[]): boolean {
+    const limit = this.modelLimits.get(accountId)?.get(model)
+    if (limit === undefined || !kinds.includes(limit.kind)) return false
+    return limit.resetAt === undefined || limit.resetAt > now
+  }
+
+  private hasActiveLimit(accountId: string, model: string, now: number, kind: WorkBuddyLimitKind): boolean {
+    return this.activeLimit(accountId, model, now, [kind])
+  }
+
+  private hasAnyActiveCreditExhaustion(accountId: string, now: number): boolean {
+    for (const [model, limit] of this.modelLimits.get(accountId) ?? []) {
+      if (limit.kind === 'credits_exhausted' && (limit.resetAt === undefined || limit.resetAt > now)) return true
+    }
+    return false
   }
 
   /** Fill missing editions from the upstream's official account profile once. */
@@ -1067,6 +1178,7 @@ export class WorkBuddyAccountStore implements WorkBuddyCredentialStoreLike {
     options?: { force?: boolean },
   ): Promise<ReadonlyMap<string, WorkBuddyCreditSnapshot>> {
     const records = await this.readAccounts()
+    await this.ensureDailyCredits()
     const now = Date.now()
     const force = options?.force === true
     if (force) this.clearSessionDead()
@@ -1089,13 +1201,34 @@ export class WorkBuddyAccountStore implements WorkBuddyCredentialStoreLike {
         await running
         continue
       }
-      const refresh = (async (): Promise<void> => {
+      const refresh: Promise<void> = Promise.resolve().then(async () => {
         try {
           const credential = await this.resolveFor(record.id)
           const credits = await fetchCredits(credential)
-          this.creditSnapshots.set(record.id, { credits, checkedAt: Date.now() })
+          if (this.creditInflight.get(record.id) !== refresh) return
+          const fetchedAt = Date.now()
+          this.creditSnapshots.set(record.id, { credits, checkedAt: fetchedAt })
           this.clearSessionDead(record.id)
+          // The composer bar's denominator: spendable total can only move the
+          // mark up; a new local day starts a fresh mark.
+          const spendable = spendableTotal(credits)
+          if (recordDailyCredit(this.dailyCredits, record.id, spendable, fetchedAt)) {
+            void this.persistDailyCredits()
+          }
+          // Exhausted credits end when a real balance is readable again; a
+          // credits refusal has no upstream reset time to wait for.
+          if (spendable > 0) {
+            const models = this.modelLimits.get(record.id)
+            if (models !== undefined) {
+              for (const [model, observation] of [...models]) {
+                if (observation.kind === 'credits_exhausted') models.delete(model)
+              }
+              if (models.size === 0) this.modelLimits.delete(record.id)
+              void this.persistLimits()
+            }
+          }
         } catch (error: unknown) {
+          if (this.creditInflight.get(record.id) !== refresh) return
           // `.message`, not `String(error)`: the card shows this text verbatim,
           // and an `Error: ` prefix in front of a sentence the user is meant to
           // read and act on is noise.
@@ -1103,12 +1236,12 @@ export class WorkBuddyAccountStore implements WorkBuddyCredentialStoreLike {
           if (message === SESSION_EXPIRED_MESSAGE) this.markSessionDead(record.id, message)
           this.creditSnapshots.set(record.id, { error: message.slice(0, 300), checkedAt: Date.now() })
         }
-      })()
+      })
       this.creditInflight.set(record.id, refresh)
       try {
         await refresh
       } finally {
-        this.creditInflight.delete(record.id)
+        if (this.creditInflight.get(record.id) === refresh) this.creditInflight.delete(record.id)
       }
     }
     return this.creditSnapshots
@@ -1116,6 +1249,111 @@ export class WorkBuddyAccountStore implements WorkBuddyCredentialStoreLike {
 
   creditSnapshot(accountId: string): WorkBuddyCreditSnapshot | undefined {
     return this.creditSnapshots.get(accountId)
+  }
+
+  observeLimit(credential: WorkBuddyCredential, model: string, limit: WorkBuddyLimitObservation): void {
+    // Matching on the token is deliberate: the credential that was actually on
+    // the wire owns the refusal, and a switch mid-flight must not misattribute
+    // it. A rotated token simply misses, which loses one observation.
+    const account = this.records?.find(record => record.credential.accessToken === credential.accessToken)
+    if (account === undefined) return
+    recordLimit(this.modelLimits, account.id, model, limit)
+    void this.persistLimits()
+  }
+
+  /** Load the recorded limits once; a missing file simply yields none. */
+  private async ensureLimits(): Promise<void> {
+    if (this.limitsLoaded) return
+    this.limitsLoaded = true
+    for (const [accountId, models] of await readLimitFile(this.limitPath())) this.modelLimits.set(accountId, models)
+  }
+
+  private limitPath(): string { return this.limitsPathOverride ?? `${this.accountOwnPath}${WORKBUDDY_LIMITS_SUFFIX}` }
+
+  private async persistLimits(): Promise<void> {
+    try {
+      await writeLimitFile(this.limitPath(), this.modelLimits)
+    } catch {
+      // A limit is a convenience, never a reason to fail a chat request.
+    }
+  }
+
+  async composerQuota(model: string): Promise<WorkBuddyComposerQuota> {
+    await this.readAccounts()
+    await this.ensureLimits()
+    await this.ensureDailyCredits()
+    const accountId = this.selectedId()
+    if (accountId === undefined) return {}
+    const snapshot = this.creditSnapshot(accountId)
+    const limit = this.modelLimits.get(accountId)?.get(model)
+    const marks = this.dailyCreditFor(accountId)
+    return {
+      accountId,
+      ...snapshot?.credits === undefined ? {} : { credits: snapshot.credits },
+      ...snapshot?.error === undefined ? {} : { unavailable: true },
+      ...limit === undefined ? {} : { limit },
+      ...marks === undefined ? {} : { todayHighest: marks.highest },
+    }
+  }
+
+  /** Today's credit high-water mark for one account, when one was observed today. */
+  dailyCreditFor(accountId: string): DailyCreditHigh | undefined {
+    const mark = this.dailyCredits.get(accountId)
+    if (mark === undefined || mark.day !== localDayKey(Date.now())) return undefined
+    return mark
+  }
+
+  /** Load the daily marks once; a missing file simply yields none. */
+  private async ensureDailyCredits(): Promise<void> {
+    if (this.dailyCreditsLoaded) return
+    this.dailyCreditsLoaded = true
+    for (const [accountId, mark] of await readDailyCreditFile(this.dailyCreditsPath())) this.dailyCredits.set(accountId, mark)
+  }
+
+  private dailyCreditsPath(): string { return this.dailyCreditsPathOverride ?? `${this.accountOwnPath}${WORKBUDDY_DAILY_CREDITS_SUFFIX}` }
+
+  private async persistDailyCredits(): Promise<void> {
+    try {
+      await writeDailyCreditFile(this.dailyCreditsPath(), this.dailyCredits)
+    } catch {
+      // A display mark is a convenience, never a reason to fail a chat request.
+    }
+  }
+
+  /** Every recorded limit for one account, newest model first; never throws. */
+  async limitsFor(accountId: string): Promise<readonly (WorkBuddyLimitObservation & { model: string })[]> {
+    await this.ensureLimits()
+    return [...(this.modelLimits.get(accountId) ?? [])]
+      .reverse()
+      .map(([model, observation]) => ({ model, ...observation }))
+  }
+
+  /** Whether this account is still out of `model`, per the recorded observation. */
+  async isLimited(accountId: string, model: string, now: number, kinds: readonly WorkBuddyLimitKind[] = ['daily_model', 'model_busy', 'cycle_quota', 'credits_exhausted', 'unknown']): Promise<boolean> {
+    await this.ensureLimits()
+    return this.activeLimit(accountId, model, now, kinds)
+  }
+
+  private invalidateAccountCredits(accountId: string): void {
+    void this.dropLimits(accountId)
+    this.creditInflight.delete(accountId)
+    this.creditSnapshots.delete(accountId)
+    this.clearSessionDead(accountId)
+  }
+
+  /**
+   * Drop one account's limits and write the rest back.
+   *
+   * The file must be read first: writing a not-yet-loaded map would replace
+   * every other account's recorded limits with an empty document.
+   */
+  private async dropLimits(accountId: string): Promise<void> {
+    await this.ensureLimits()
+    await this.ensureDailyCredits()
+    forgetLimits(this.modelLimits, accountId)
+    forgetDailyCredits(this.dailyCredits, accountId)
+    await this.persistLimits()
+    await this.persistDailyCredits()
   }
 
   /** The reason this account's session was revoked, or undefined while it lives. */
@@ -1139,6 +1377,20 @@ export class WorkBuddyAccountStore implements WorkBuddyCredentialStoreLike {
     if (!records.some(record => record.id === accountId)) throw new Error('workbuddy-ai: account not found')
     this.selectedAccountId = accountId
     await this.persist()
+    // Choosing an account by hand says "I want to use this one"; a stale
+    // exhausted-credit mark must not keep routing around it.
+    await this.ensureLimits()
+    const models = this.modelLimits.get(accountId)
+    if (models !== undefined) {
+      let changed = false
+      for (const [model, observation] of [...models]) {
+        if (observation.kind === 'credits_exhausted') { models.delete(model); changed = true }
+      }
+      if (changed) {
+        if (models.size === 0) this.modelLimits.delete(accountId)
+        await this.persistLimits()
+      }
+    }
   }
 
   async importCredential(credential: WorkBuddyCredential, accountId?: string): Promise<WorkBuddyCredential> {
@@ -1149,13 +1401,66 @@ export class WorkBuddyAccountStore implements WorkBuddyCredentialStoreLike {
     const records = await this.readAccounts()
     const id = accountId ?? accountIdFor(this.region, next)
     const existing = records.find(record => record.id === id)
-    if (existing === undefined) records.push({ id, credential: next, checkinEnabled: false })
-    else existing.credential = mergeAccountEdition(existing.credential, next)
+    if (existing === undefined) records.push({ id, credential: next, checkinEnabled: false, backup: false })
+    else existing.credential = next.edition === undefined ? mergeAccountEdition(next, existing.credential) : next
     this.selectedAccountId = id
     await this.persist()
-    // Signing in again is the fix for a revoked session, so the marker goes.
+    // Signing in again is the fix for a revoked session, so the marker and the
+    // stale balance go. A recorded limit does not: a daily model limit outlives
+    // the session, and dropping it would report a spent model as available.
+    this.creditInflight.delete(id)
+    this.creditSnapshots.delete(id)
     this.clearSessionDead(id)
-    return next
+    return existing?.credential ?? next
+  }
+
+  /**
+   * Add many credentials in one write.
+   *
+   * A bulk import is one user gesture, so it must not rewrite the sidecar once
+   * per row, and it must not steal the selection: a user importing a file of
+   * captured sign-ins still expects the account they are working in to stay
+   * active. An id that is already stored keeps its row and only takes the newer
+   * token pair — importing a file twice is idempotent.
+   *
+   * @returns the ids added and the ids refreshed in place.
+   */
+  async importCredentials(credentials: readonly WorkBuddyCredential[]): Promise<{ added: string[]; updated: string[] }> {
+    const records = await this.readAccounts()
+    const added: string[] = []
+    const updated: string[] = []
+    for (const incoming of credentials) {
+      const next = normalizeRegionCredential(this.region, { ...incoming, source: 'dsh' })
+      const id = accountIdFor(this.region, next)
+      const existing = records.find(record => record.id === id)
+      if (existing === undefined) {
+        records.push({ id, credential: next, checkinEnabled: false, backup: false })
+        added.push(id)
+        continue
+      }
+      // A re-import is a deliberate token refresh, so the newer pair wins while
+      // the row keeps its note and its check-in switch.
+      existing.credential = {
+        ...mergeAccountEdition(existing.credential, next),
+        accessToken: next.accessToken,
+        refreshToken: next.refreshToken,
+        expiresAtMs: next.expiresAtMs,
+        ...next.refreshExpiresAtMs === undefined ? {} : { refreshExpiresAtMs: next.refreshExpiresAtMs },
+        ...next.nickname === undefined ? {} : { nickname: next.nickname },
+      }
+      updated.push(id)
+    }
+    if (added.length === 0 && updated.length === 0) return { added, updated }
+    if (this.selectedAccountId === undefined) this.selectedAccountId = added[0] ?? updated[0]
+    await this.persist()
+    // A re-import refreshes the session, not the day's limits: the recorded
+    // refusals stay until they expire, or the account is removed.
+    for (const id of [...added, ...updated]) {
+      this.creditInflight.delete(id)
+      this.creditSnapshots.delete(id)
+      this.clearSessionDead(id)
+    }
+    return { added, updated }
   }
 
   async setCheckinEnabled(accountId: string, enabled: boolean): Promise<void> {
@@ -1185,14 +1490,26 @@ export class WorkBuddyAccountStore implements WorkBuddyCredentialStoreLike {
     this.records = kept
     this.selectedAccountId = kept[0]?.id
     await this.persist()
+    this.invalidateAccountCredits(accountId)
   }
 
   /** Existing logout semantics: remove all plugin-owned credentials, never desktop auth. */
   async logout(): Promise<void> {
     this.records = []
     this.selectedAccountId = undefined
+    this.modelLimits.clear()
+    this.limitsLoaded = true
+    this.dailyCredits.clear()
+    this.dailyCreditsLoaded = true
+    this.creditInflight.clear()
+    this.creditSnapshots.clear()
+    this.clearSessionDead()
     await rm(this.accountOwnPath, { force: true })
     await rm(this.accountsPath, { force: true })
     await rm(`${this.accountOwnPath}.lock`, { force: true })
+    // Signing out must not leave the next start reading limits for accounts
+    // that no longer exist.
+    await removeLimitFile(this.limitPath())
+    await removeDailyCreditFile(this.dailyCreditsPath())
   }
 }

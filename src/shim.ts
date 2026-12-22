@@ -23,11 +23,12 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { connect } from 'node:net'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
-import type { WorkBuddyCredentialStoreLike } from './auth.ts'
+import type { WorkBuddyCredential, WorkBuddyCredentialStoreLike } from './auth.ts'
 import type { WorkBuddyCatalog } from './catalog.ts'
 import { describeError } from './error-detail.ts'
 import { hostIsLoopback, originIsLoopback } from './loopback.ts'
-import { isModelNotAllowed, prepareChatBody, separateTokenBoundaries, WorkBuddyUpstreamClient, type UpstreamErrorKind } from './upstream.ts'
+import type { WorkBuddyLimitKind } from './status-paths.ts'
+import { isModelNotAllowed, prepareChatBody, separateTokenBoundaries, WorkBuddyUpstreamClient, type UpstreamErrorKind, type WorkBuddyChatResult } from './upstream.ts'
 
 /** Minimal logger surface the plugin context already provides. */
 export interface ShimLogger {
@@ -62,8 +63,31 @@ export interface WorkBuddyShimOptions {
    * its model list and the picker stops offering a model this account cannot use.
    */
   onModelUnavailable?: (id: string) => void
+  onLimitObserved?: (credential: Awaited<ReturnType<WorkBuddyCredentialStoreLike['resolve']>>, model: string, limit: {
+    kind: WorkBuddyLimitKind; observedAt: number; resetAt?: number; code?: number
+  }) => void
+  /**
+   * Resolve a whitelisted account that can take over a refused request in the
+   * same HTTP call. Absent means no seamless failover (the refusal is returned
+   * to the caller unchanged).
+   */
+  resolveFailover?: (
+    model: string,
+    trigger: WorkBuddyLimitKind,
+    tried: readonly string[],
+  ) => Promise<{ accountId: string; credential: WorkBuddyCredential } | undefined>
+  /**
+   * Called after a backup account answered successfully, to persist the choice
+   * and refresh the catalog. Awaited: the next request must already see it.
+   */
+  onFailoverSuccess?: (from: string | undefined, to: string, model: string, trigger: WorkBuddyLimitKind) => Promise<void> | void
+  /** Refusal kinds that may hand the same request to another whitelisted account. */
+  failoverKinds?: ReadonlySet<WorkBuddyLimitKind>
   logger?: ShimLogger
 }
+
+/** Refusal kinds that a whitelisted backup account can take over. */
+export const SEAMLESS_FAILOVER_KINDS: ReadonlySet<WorkBuddyLimitKind> = new Set(['daily_model', 'model_busy', 'cycle_quota', 'credits_exhausted'])
 
 const REQUEST_BODY_LIMIT = 64 * 1024 * 1024
 
@@ -328,7 +352,7 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       writeOpenAIError(res, 415, 'unsupported_media_type', 'Content-Type must be application/json')
       return
     }
-    let credential
+    let credential: WorkBuddyCredential
     try {
       credential = await store.resolve()
     } catch (error: unknown) {
@@ -345,27 +369,68 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
     // battle, breaking the runs is not, so the structural layer runs everywhere.
     // It only moves white space, so the international route loses nothing.
     const forwarded = separateTokenBoundaries(prepared)
+    const model = modelOf(prepared)
 
     const controller = new AbortController()
     req.on('close', () => controller.abort())
+
+    // One refusal is recorded against the credential that was on the wire. When
+    // the user opted into automatic switching and a whitelisted, healthy
+    // account exists, the *same* HTTP call is retried there before the caller
+    // ever sees an error. Only refusals that arrive before any response headers
+    // are retried; once an answer is streaming it is never replayed.
     const sessionId = req.headers['agent-session-id']
-    const result = await client.chatStream(
-      credential,
-      forwarded,
-      controller.signal,
-      typeof sessionId === 'string' && sessionId.length > 0 ? sessionId : undefined,
-    )
+    const sessionIdHeader = typeof sessionId === 'string' && sessionId.length > 0 ? sessionId : undefined
+    const failoverKinds = options.failoverKinds ?? SEAMLESS_FAILOVER_KINDS
+    const tried: string[] = []
+    const initialAccountId = store.selectedId?.()
+    if (initialAccountId !== undefined) tried.push(initialAccountId)
+    const fromAccountId = initialAccountId
+    let trigger: WorkBuddyLimitKind | undefined
+    let result: WorkBuddyChatResult
+    for (;;) {
+      result = await client.chatStream(credential, forwarded, controller.signal, sessionIdHeader)
+      if (result.ok) break
+      if (model !== undefined && result.limit !== undefined) {
+        const observedAt = Date.now()
+        options.onLimitObserved?.(credential, model, {
+          kind: result.limit.kind, observedAt,
+          ...result.limit.code === undefined ? {} : { code: result.limit.code },
+          ...result.retryAt === undefined ? {} : { resetAt: result.retryAt },
+        })
+        const kind = result.limit.kind
+        if (failoverKinds.has(kind) && options.resolveFailover !== undefined) {
+          const next = await options.resolveFailover(model, kind, tried).catch(() => undefined)
+          if (next !== undefined && !tried.includes(next.accountId)) {
+            tried.push(next.accountId)
+            credential = next.credential
+            trigger = kind
+            continue
+          }
+        }
+      }
+      break
+    }
 
     if (!result.ok) {
       logger?.warn(
-        `dsh-workbuddy: upstream chat failed: ${result.kind} (http ${result.status}) model=${modelOf(prepared) ?? '?'}: ${result.message.slice(0, 1000)}`,
+        `dsh-workbuddy: upstream chat failed: ${result.kind} (http ${result.status}) model=${model ?? '?'}: ${result.message.slice(0, 1000)}`,
         ...result.cause === undefined ? [] : [result.cause],
       )
+      if (model !== undefined && result.limit !== undefined) {
+        const observedAt = Date.now()
+        // A reset far away must reach the host as a retry delay: dsh-llm-retry
+        // stops retrying once the provider's delay exceeds its own maximum, so
+        // forwarding it is what turns "resets tomorrow" into "do not retry".
+        if (result.retryAt !== undefined && result.retryAt > observedAt) {
+          const retryAfter = String(Math.max(0, Math.ceil((result.retryAt - observedAt) / 1000)))
+          if (!res.headersSent) res.setHeader('Retry-After', retryAfter)
+        }
+      }
       // A "not allowed for user type" refusal is a capability fact about this
       // account, not a transient error: remember it so the picker stops offering
       // a model that can only ever 400 here.
       if (isModelNotAllowed(result.message)) {
-        const model = modelOf(prepared)
         if (model !== undefined && !catalog.isUnavailable(model)) {
           catalog.markUnavailable(model)
           options.onModelUnavailable?.(model)
@@ -378,6 +443,20 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
         `workbuddy-ai upstream ${result.kind} (http ${result.status}): ${result.message.slice(0, 400)}`,
       )
       return
+    }
+
+    // A refused request that succeeded on another account makes that account
+    // the active one for later requests, and the catalog is re-read for it.
+    if (trigger !== undefined && model !== undefined) {
+      const accountId = store.selectedId?.()
+      // The credential actually used is the one that answered; find its account
+      // by matching the token against the resolved candidates we tried.
+      const to = tried.at(-1) ?? accountId
+      if (to !== undefined) {
+        await Promise.resolve(options.onFailoverSuccess?.(fromAccountId, to, model, trigger)).catch(error => {
+          logger?.warn('dsh-workbuddy: failover bookkeeping failed', error)
+        })
+      }
     }
 
     res.writeHead(200, {

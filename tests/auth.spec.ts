@@ -9,7 +9,7 @@ const cleanup: string[] = []
 afterEach(async () => {
   while (cleanup.length > 0) {
     const path = cleanup.pop()
-    if (path !== undefined) await rm(path, { recursive: true, force: true })
+    if (path !== undefined) await rm(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })
   }
 })
 
@@ -194,6 +194,36 @@ describe('WorkBuddyAccountStore', () => {
     store.markSessionDead(account!.id, '会话已失效')
     await store.importCredential({ ...credential, accessToken: 'fresh' }, account!.id)
     expect(store.sessionDeadReason(account!.id)).toBeUndefined()
+    expect(store.creditSnapshot(account!.id)).toBeUndefined()
+    await store.refreshCreditSnapshots(fetchCredits, ttl, ttl)
+    expect(reads).toBe(2)
+
+    // A request started before the next sign-in cannot overwrite new credits.
+    const started = Promise.withResolvers<void>()
+    const late = Promise.withResolvers<WorkBuddyCredits>()
+    const oldRefresh = store.refreshCreditSnapshots(() => {
+      started.resolve()
+      return late.promise
+    }, ttl, ttl, { force: true })
+    await started.promise
+    await store.importCredential({ ...credential, accessToken: 'newest' }, account!.id)
+    await store.refreshCreditSnapshots(async () => ({ total: 42, accounts: [] }), ttl, ttl)
+    late.reject(new Error('old session'))
+    await oldRefresh
+    expect(store.creditSnapshot(account!.id)?.credits?.total).toBe(42)
+    const newest = await store.resolve()
+    const limit = { kind: 'daily_model' as const, observedAt: Date.now() }
+    store.observeLimit(credential, 'model', limit)
+    expect(await store.composerQuota('model')).not.toHaveProperty('limit')
+    store.observeLimit(newest, 'model', limit)
+    expect(await store.composerQuota('model')).toMatchObject({ accountId: account!.id, limit })
+    expect(await store.composerQuota('other')).not.toHaveProperty('limit')
+    const second = await store.importCredential({ ...credential, uid: 'second', accessToken: 'second' })
+    expect(await store.composerQuota('model')).not.toHaveProperty('limit')
+    store.observeLimit(second, 'model', { ...limit, kind: 'credits_exhausted' })
+    expect(await store.composerQuota('model')).toMatchObject({ limit: { kind: 'credits_exhausted' } })
+    await store.select(account!.id)
+    expect(await store.composerQuota('model')).toMatchObject({ limit })
   })
 
   it('merges the official desktop edition into an existing sidecar account', async () => {

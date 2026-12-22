@@ -62,6 +62,55 @@ export interface WorkBuddyWebCredits {
   accounts: readonly WorkBuddyWebCreditAccount[]
 }
 
+/**
+ * Why the upstream refused one model for one account.
+ *
+ * Only `daily_model` is worth routing around: the model itself is spent until
+ * the reset. `model_busy` clears in seconds, `cycle_quota` and
+ * `credits_exhausted` are about the account rather than the model, and
+ * `unknown` means the body carried no recognisable business code.
+ */
+export type WorkBuddyLimitKind =
+  | 'daily_model'
+  | 'model_busy'
+  | 'cycle_quota'
+  | 'credits_exhausted'
+  | 'unknown'
+
+export interface WorkBuddyLimitObservation {
+  kind: WorkBuddyLimitKind
+  observedAt: number
+  /** Epoch ms the limit lifts, when the upstream named one. */
+  resetAt?: number
+  /** Upstream business code, e.g. `6004`. */
+  code?: number
+}
+
+export interface WorkBuddyComposerQuota {
+  accountId?: string
+  credits?: WorkBuddyWebCredits
+  unavailable?: boolean
+  limit?: WorkBuddyLimitObservation
+  /** Every signed-in account of this region, so the popover can offer a switch. */
+  accounts?: readonly { id: string; label: string; selected: boolean; backup?: boolean }[]
+  /** Key for the switch and toggle writes this popover offers. */
+  controlKey?: string
+  autoSwitchOnLimit?: boolean
+  lastAutoSwitch?: { model: string; from: string; to: string; at: number; kind: WorkBuddyLimitKind }
+  /** Today's highest observed spendable total for the selected account; the bar's denominator. */
+  todayHighest?: number
+  /** The mark only covers the time since the plugin first observed today (not from midnight). */
+  todaySinceObservation?: boolean
+  /** How the composer shows the quota: off, an icon+percent, or the thin bar. */
+  quotaDisplay?: 'off' | 'percent' | 'bar'
+}
+
+/** One account's recorded limits, for the read-only per-account view. */
+export interface WorkBuddyAccountLimits {
+  accountId: string
+  limits: readonly (WorkBuddyLimitObservation & { model: string })[]
+}
+
 /** Billing convenience facts for one model, rendered as card badges. */
 export interface WorkBuddyWebModelBadge {
   id: string
@@ -116,6 +165,10 @@ export interface WorkBuddyWebAccount {
   expiresAt?: number
   selected: boolean
   checkinEnabled?: boolean
+  /** Marked as an automatic fallback when this account hits a daily model limit. */
+  backup?: boolean
+  /** Models the upstream refused for this account, newest observation first. */
+  limits?: readonly (WorkBuddyLimitObservation & { model: string })[]
   /** Today's check-in state for this account; absent when it was never read. */
   checkin?: { todayCheckedIn?: boolean; todayCredit?: number; streakDays?: number }
   /** Growth-plan ("小猫成长计划") state; absent when it was never read. */
@@ -195,6 +248,11 @@ export type WorkBuddyWebStatus =
     regions?: readonly WorkBuddyWebRegion[]
     refreshPolicy?: { activeMinutes: number; inactiveMinutes: number }
     autoCheckin?: boolean
+    /** Whether a daily model limit may hand the next request to a whitelisted account. */
+    autoSwitchOnLimit?: boolean
+    /** The most recent automatic hand-over, so the card can explain the selection. */
+    lastAutoSwitch?: { region: 'cn' | 'global'; model: string; from: string; to: string; at: number; kind: WorkBuddyLimitKind }
+    quotaDisplay?: WorkBuddyComposerQuotaDisplay
   }
   | { status: 'error'; message: string }
 
@@ -216,3 +274,18 @@ export type WorkBuddyControlAction =
   | { action: 'setAutoCheckin'; enabled: boolean }
   | { action: 'setModelEnabled'; model: string; enabled: boolean; region?: 'cn' | 'global' }
   | { action: 'setModelsEnabled'; models: readonly string[]; enabled: boolean; region?: 'cn' | 'global' }
+  | { action: 'factoryReset' }
+  | { action: 'checkUpdate' }
+  | { action: 'update' }
+  /**
+   * Import account rows from a pasted or picked JSON document. The body carries
+   * the document verbatim; the host parses it, so the card never has to know the
+   * accepted shapes.
+   */
+  | { action: 'importAccounts'; region: 'cn' | 'global'; document: string }
+  | { action: 'setAccountBackup'; region: 'cn' | 'global'; accountId: string; backup: boolean }
+  | { action: 'setAutoSwitchOnLimit'; enabled: boolean }
+  | { action: 'setQuotaDisplay'; mode: WorkBuddyComposerQuotaDisplay }
+
+/** Composer quota presentation; `off` hides the compact control entirely. */
+export type WorkBuddyComposerQuotaDisplay = 'off' | 'percent' | 'bar'

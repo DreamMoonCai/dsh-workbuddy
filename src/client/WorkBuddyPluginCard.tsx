@@ -112,6 +112,9 @@ const radioInputStyle: CSSProperties = { ...formControlStyle, flex: 'none', widt
 const accountItemStyle: CSSProperties = { display: 'flex', flexDirection: 'column', gap: 8, padding: 10, border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 8, background: 'var(--dsw-alias-bg-layer-1)' }
 /** The account in use answers "which one am I on?" with an outline, not a chip alone. */
 const accountItemSelectedStyle: CSSProperties = { borderColor: 'var(--dsw-alias-brand-primary)', boxShadow: 'inset 0 0 0 1px var(--dsw-alias-brand-primary)' }
+/** The manual sign-in fallback reads as a link, not a second primary button. */
+const loginLinkStyle: CSSProperties = { color: 'var(--dsw-alias-brand-primary, #4b8cff)', textDecoration: 'underline', wordBreak: 'break-all' }
+const utilityLinkStyle: CSSProperties = { ...loginLinkStyle, fontSize: 12 }
 const accountMetaStyle: CSSProperties = { fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-tertiary)' }
 /** A package inside the warning window. Tertiary weight first, not bright. */
 const expiringSoonStyle: CSSProperties = { fontSize: 12, lineHeight: '18px', fontWeight: 500, color: 'var(--dsw-alias-state-warn-primary, #d19100)' }
@@ -134,6 +137,12 @@ const quotaLabelStyle: CSSProperties = { display: 'flex', justifyContent: 'space
 const modelRowStyle: CSSProperties = { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, padding: '6px 0' }
 const modelBadgeStyle: CSSProperties = { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }
 const modelRateStyle: CSSProperties = { fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-tertiary)' }
+
+/** The import panel: a bordered block inside the account section. */
+const importPanelStyle: CSSProperties = { display: 'flex', flexDirection: 'column', gap: 8, padding: 12, border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 8, background: 'var(--dsw-alias-bg-layer-1)' }
+
+/** The paste box; monospaced because the content is a JSON document. */
+const importTextareaStyle: CSSProperties = { boxSizing: 'border-box', width: '100%', minHeight: 96, padding: 8, border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 6, background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12, lineHeight: '18px', resize: 'vertical' }
 const chipStyle: CSSProperties = {
   padding: '1px 8px', borderRadius: 999, fontSize: 11, lineHeight: '18px',
   background: 'var(--dsw-alias-state-success-subtle, rgba(34, 160, 107, 0.12))',
@@ -271,11 +280,14 @@ interface ControlResult {
   ok: boolean
   error?: string
   authUrl?: string
-  pending?: boolean
+    pending?: boolean
+    version?: string
   /** Normalized note the host stored, so the card need not re-read the document. */
   note?: string | null
   /** Outcome of a manual check-in: `checked-in`, `already-checked-in` or `error`. */
   checkin?: { state: string; reason?: string; claimed?: number }
+  /** What an account import actually wrote, plus the rows it refused. */
+  imported?: { added: readonly string[]; updated: readonly string[]; rejected: readonly { index: number; reason: string }[] }
 }
 
 interface ConnectivityFeedback {
@@ -314,13 +326,15 @@ async function postControl(key: string, body: unknown): Promise<ControlResult> {
       state?: string
       reason?: string
       authUrl?: string
-      pending?: boolean
-      note?: string | null
+       pending?: boolean
+       version?: string
+       note?: string | null
       checkin?: { state?: string; reason?: string; claimed?: number }
+      imported?: { added?: unknown; updated?: unknown; rejected?: unknown }
     } | undefined
     // A probe can answer 200 with a non-`ok` state; that is a refusal the card
     // must show, not a success.
-    if (payload !== undefined && payload.state !== undefined && payload.state !== 'ok' && payload.state !== 'cleared') {
+    if (payload !== undefined && payload.state !== undefined && !['ok', 'cleared', 'updated', 'up-to-date', 'available'].includes(payload.state)) {
       return { ok: false, error: payload.reason ?? payload.state }
     }
     const checkin = payload?.checkin
@@ -328,6 +342,9 @@ async function postControl(key: string, body: unknown): Promise<ControlResult> {
       ok: true,
       ...typeof payload?.authUrl === 'string' && payload.authUrl !== '' ? { authUrl: payload.authUrl } : {},
       ...payload !== undefined && 'note' in payload ? { note: typeof payload.note === 'string' ? payload.note : null } : {},
+      ...payload?.state === 'updated' && typeof (payload as { version?: unknown }).version === 'string' ? { note: `Updated to ${(payload as { version: string }).version}` } : {},
+      ...payload?.state === 'up-to-date' ? { note: 'Already up to date.' } : {},
+      ...payload?.state === 'available' && typeof payload.version === 'string' ? { note: `Update available: ${payload.version}` } : {},
       ...checkin === undefined || typeof checkin.state !== 'string' ? {} : {
         checkin: {
           state: checkin.state,
@@ -336,10 +353,123 @@ async function postControl(key: string, body: unknown): Promise<ControlResult> {
         },
       },
       pending: payload?.pending === true,
+      ...describeImported(payload?.imported),
     }
   } catch (error: unknown) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
   }
+}
+
+/**
+ * Shape the import result the host returned, dropping anything malformed.
+ *
+ * Counts are all the card shows, so a partially-trusted payload is fine: an
+ * unexpected type is treated as "nothing reported" rather than forwarded into
+ * the dialog as a broken object.
+ */
+function describeImported(value: unknown): Pick<ControlResult, 'imported'> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
+  const wrapped = value as Record<string, unknown>
+  const ids = (input: unknown): string[] => Array.isArray(input)
+    ? input.filter((item): item is string => typeof item === 'string')
+    : []
+  const rejected = Array.isArray(wrapped['rejected'])
+    ? wrapped['rejected'].flatMap((item): { index: number; reason: string }[] => {
+        if (typeof item !== 'object' || item === null || Array.isArray(item)) return []
+        const row = item as Record<string, unknown>
+        return typeof row['index'] === 'number' && typeof row['reason'] === 'string'
+          ? [{ index: row['index'], reason: row['reason'] }]
+          : []
+      })
+    : []
+  return { imported: { added: ids(wrapped['added']), updated: ids(wrapped['updated']), rejected } }
+}
+
+/**
+ * The account-import dialog.
+ *
+ * Two ways in, because both are real: a file picker for the exported document a
+ * user already has, and a paste box for the rows they copied out of one. The
+ * document is opaque here — the host parses it — so the dialog only decides when
+ * there is something to send and what to report afterwards.
+ */
+function ImportAccountsDialog(props: {
+  region: 'cn' | 'global'
+  t: WorkBuddyPluginCardInjected['t']
+  busy: boolean
+  report?: { added: number; updated: number; rejected: { index: number; reason: string }[] } | undefined
+  onClose: () => void
+  onSubmit: (document: string) => void
+}): ReactElement {
+  const { region, t, busy, report, onClose, onSubmit } = props
+  const [text, setText] = useState('')
+  const [fileName, setFileName] = useState<string | undefined>(undefined)
+  const [readError, setReadError] = useState<string | undefined>(undefined)
+
+  const pickFile = useCallback(async (file: File | undefined): Promise<void> => {
+    if (file === undefined) return
+    setReadError(undefined)
+    try {
+      const content = await file.text()
+      setText(content)
+      setFileName(file.name)
+    } catch (error: unknown) {
+      setFileName(undefined)
+      setReadError(error instanceof Error ? error.message : String(error))
+    }
+  }, [])
+
+  return (
+    <div style={importPanelStyle}>
+      <p style={bodyStyle}>{t('importAccountsHint')}</p>
+      <div style={rowStyle}>
+        <label style={{ ...buttonStyle, display: 'inline-flex', alignItems: 'center', cursor: 'pointer' }}>
+          {t('importPickFile')}
+          <input
+            type="file"
+            accept=".json,application/json"
+            style={{ display: 'none' }}
+            onChange={event => { void pickFile(event.currentTarget.files?.[0] ?? undefined); event.currentTarget.value = '' }}
+          />
+        </label>
+        <span style={modelRateStyle}>{fileName ?? t('importNoFile')}</span>
+      </div>
+      <textarea
+        value={text}
+        onChange={event => { setText(event.currentTarget.value); setFileName(undefined) }}
+        placeholder={t('importPastePlaceholder')}
+        rows={6}
+        spellCheck={false}
+        style={importTextareaStyle}
+      />
+      {readError === undefined ? null : <p style={errorStyle}>{t('importReadFailed', { message: readError })}</p>}
+      {report === undefined
+        ? null
+        : (
+          <div style={modelRateStyle}>
+            <p>{t('importDone', { added: report.added, updated: report.updated })}</p>
+            {report.rejected.length === 0
+              ? null
+              : (
+                <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>
+                  {report.rejected.map(row => <li key={`${row.index}:${row.reason}`}>{t('importRejected', { index: row.index + 1, reason: row.reason })}</li>)}
+                </ul>
+              )}
+          </div>
+        )}
+      <div style={rowStyle}>
+        <button
+          type="button"
+          style={buttonStyle}
+          disabled={busy || text.trim() === ''}
+          onClick={() => { onSubmit(text) }}
+        >
+          {t('importSubmit')}
+        </button>
+        <button type="button" style={buttonStyle} onClick={onClose}>{t('cancelNote')}</button>
+      </div>
+    </div>
+  )
 }
 
 /** One model row: name, badges, and why it is or is not selectable. */
@@ -388,6 +518,17 @@ function ModelRow(props: {
  * used only to change state, and a successful change triggers a re-read so the
  * card never shows an optimistic value the host did not accept.
  */
+/**
+ * Where a started login is remembered across a page reload.
+ *
+ * A WebView without multi-window support navigates in place, so tapping the
+ * sign-in link unmounts this card while the host keeps its login state for
+ * {@link LOGIN_RESUME_TTL_MS}. Remembering the URL lets the remounted card
+ * resume polling instead of dropping the token the browser just issued.
+ */
+const LOGIN_RESUME_KEY = 'dsh-workbuddy.login'
+const LOGIN_RESUME_TTL_MS = 15 * 60 * 1000
+
 export function WorkBuddyPluginCard(props: WorkBuddyPluginCardProps): ReactElement {
   const t = props.t ?? ((key: WorkBuddySettingsKey) => key)
   const fixedRegion = props.region
@@ -398,6 +539,7 @@ export function WorkBuddyPluginCard(props: WorkBuddyPluginCardProps): ReactEleme
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | undefined>(undefined)
   const [waitingLogin, setWaitingLogin] = useState(false)
+  const [loginUrl, setLoginUrl] = useState<string | undefined>(undefined)
   const [loginRegion, setLoginRegion] = useState<'cn' | 'global'>('global')
   const [regionTab, setRegionTab] = useState<'cn' | 'global'>('cn')
   const [removeAccountId, setRemoveAccountId] = useState<string | undefined>(undefined)
@@ -406,6 +548,14 @@ export function WorkBuddyPluginCard(props: WorkBuddyPluginCardProps): ReactEleme
   const [connectivityFeedback, setConnectivityFeedback] = useState<Record<string, ConnectivityFeedback>>({})
   const [checkinFeedback, setCheckinFeedback] = useState<Record<string, CheckinFeedback>>({})
   const [modelQuery, setModelQuery] = useState('')
+  const [updateState, setUpdateState] = useState<string | undefined>(undefined)
+  const [updateAvailable, setUpdateAvailable] = useState(false)
+  const [updateConfirm, setUpdateConfirm] = useState(false)
+  const [resetConfirm, setResetConfirm] = useState(false)
+  /** Open state of the import dialog; the document lives in the input element. */
+  const [importOpen, setImportOpen] = useState(false)
+  /** Result of the last import, shown inside the dialog until it is closed. */
+  const [importReport, setImportReport] = useState<{ added: number; updated: number; rejected: { index: number; reason: string }[] } | undefined>(undefined)
   const mounted = useRef(true)
 
   const load = useCallback(async (forceCredits = false): Promise<void> => {
@@ -500,6 +650,7 @@ export function WorkBuddyPluginCard(props: WorkBuddyPluginCardProps): ReactEleme
     setBusy(true)
     try {
       const result = await postControl(controlKey, body)
+      if (result.ok) window.dispatchEvent(new Event('dsh-workbuddy:accounts-changed'))
       if (!result.ok) {
         setError(result.error ?? t('requestFailed'))
         // A rejected write can still have taken effect in memory (that is what
@@ -535,6 +686,33 @@ export function WorkBuddyPluginCard(props: WorkBuddyPluginCardProps): ReactEleme
     }
   }, [])
 
+  /** Stop waiting for a browser login and forget it across reloads. */
+  const endLogin = useCallback((): void => {
+    setWaitingLogin(false)
+    setLoginUrl(undefined)
+    try {
+      window.sessionStorage.removeItem(LOGIN_RESUME_KEY)
+    } catch {
+      // Nothing stored, nothing to clean up.
+    }
+  }, [])
+  /**
+   * Import every account row in a picked or pasted document.
+   *
+   * The host owns parsing and validation, so this only moves text and reports
+   * what came back. `applyPatch` is deliberately not used: how many rows land is
+   * only known after the write, and `load()` below paints the truth.
+   */
+  const onImportAccounts = useCallback(async (region: 'cn' | 'global', document: string): Promise<void> => {
+    const result = await runControl({ action: 'importAccounts', region, document })
+    const imported = result.imported
+    if (!result.ok || imported === undefined) {
+      setImportReport({ added: 0, updated: 0, rejected: [{ index: 0, reason: result.error ?? t('requestFailed') }] })
+      return
+    }
+    setImportReport({ added: imported.added.length, updated: imported.updated.length, rejected: [...imported.rejected] })
+  }, [runControl, t])
+
   const onConnect = useCallback(async (region: 'cn' | 'global' = 'global'): Promise<void> => {
     if (controlKey === undefined) return
     setBusy(true)
@@ -542,21 +720,58 @@ export function WorkBuddyPluginCard(props: WorkBuddyPluginCardProps): ReactEleme
     try {
       const result = await postControl(controlKey, { action: 'loginStart', region })
       if (!result.ok || result.authUrl === undefined) {
-        setWaitingLogin(false)
+        endLogin()
         setError(result.error ?? t('loginFailed', { message: t('requestFailed') }))
         return
       }
       setError(undefined)
+      setLoginUrl(result.authUrl)
       setWaitingLogin(true)
-      // The host opens this URL (openAuthUrl in oauth.ts) and it is the only
-      // opener: a second window.open here raced two tabs against one single-use
-      // login state, and whichever loaded first consumed it while the other
-      // showed the site's "login link incomplete" failure. The redundant
-      // "open login page" link is gone for the same reason — one button, one tab.
+      // The host still opens this URL itself (openAuthUrl in oauth.ts) and stays
+      // the only opener: a second automatic window.open raced two tabs against
+      // one single-use login state, and whichever loaded first consumed it while
+      // the other showed the site's "login link incomplete" failure. What the
+      // card adds is a link the *user* clicks, because a host with no desktop
+      // browser (an Android Host, a headless Linux box) cannot open anything and
+      // the authUrl would otherwise be lost.
+      try {
+        window.sessionStorage.setItem(LOGIN_RESUME_KEY, JSON.stringify({ authUrl: result.authUrl, region, startedAt: Date.now() }))
+      } catch {
+        // No sessionStorage: the card still polls, it just cannot survive a reload.
+      }
     } finally {
       if (mounted.current) setBusy(false)
     }
-  }, [controlKey, t])
+  }, [controlKey, t, endLogin])
+
+  // Resume a login this tab started before it navigated to the sign-in page.
+  useEffect(() => {
+    let raw: string | null = null
+    try {
+      raw = window.sessionStorage.getItem(LOGIN_RESUME_KEY)
+    } catch {
+      return
+    }
+    if (raw === null) return
+    let saved: { authUrl?: unknown; region?: unknown; startedAt?: unknown }
+    try {
+      saved = JSON.parse(raw) as typeof saved
+    } catch {
+      return
+    }
+    const fresh = typeof saved.startedAt === 'number' && Date.now() - saved.startedAt < LOGIN_RESUME_TTL_MS
+    if (!fresh || typeof saved.authUrl !== 'string' || saved.authUrl === '') {
+      try {
+        window.sessionStorage.removeItem(LOGIN_RESUME_KEY)
+      } catch {
+        // Nothing stored, nothing to clean up.
+      }
+      return
+    }
+    setLoginUrl(saved.authUrl)
+    setLoginRegion(saved.region === 'cn' ? 'cn' : 'global')
+    setWaitingLogin(true)
+  }, [])
 
   useEffect(() => {
     if (!waitingLogin || controlKey === undefined) return
@@ -564,17 +779,18 @@ export function WorkBuddyPluginCard(props: WorkBuddyPluginCardProps): ReactEleme
       void (async () => {
         const result = await postControl(controlKey, { action: 'loginPoll', region: loginRegion })
         if (!result.ok) {
-          setWaitingLogin(false)
+          endLogin()
           setError(t('loginFailed', { message: result.error ?? t('requestFailed') }))
           return
         }
         if (result.pending === true) return
-        setWaitingLogin(false)
+        endLogin()
+        window.dispatchEvent(new Event('dsh-workbuddy:accounts-changed'))
         await load()
       })()
     }, LOGIN_POLL_INTERVAL_MS)
     return () => { clearInterval(timer) }
-  }, [waitingLogin, controlKey, load, loginRegion, t])
+  }, [waitingLogin, controlKey, load, loginRegion, t, endLogin])
 
   const onScope = useCallback((next: WorkBuddyModelScope): void => {
     // Always name the region: the host falls back to global when it is missing,
@@ -600,6 +816,37 @@ export function WorkBuddyPluginCard(props: WorkBuddyPluginCardProps): ReactEleme
   const onClearProbe = useCallback((): void => {
     void runControl({ action: 'clearProbe' })
   }, [runControl])
+
+  const onUpdate = useCallback(async (): Promise<void> => {
+    setUpdateConfirm(false)
+    setUpdateState(t('updating'))
+    const result = await runControl({ action: 'update' })
+    if (!result.ok) setUpdateState(t('updateFailed', { message: result.error ?? t('requestFailed') }))
+    else if (result.note !== undefined) setUpdateState(result.note ?? t('updateUpToDate'))
+    else setUpdateState(t('updateUpToDate'))
+  }, [runControl, t])
+
+  const onCheckUpdate = useCallback(async (): Promise<void> => {
+    const result = await runControl({ action: 'checkUpdate' })
+    if (!result.ok) {
+      setUpdateAvailable(false)
+      setUpdateState(t('updateFailed', { message: result.error ?? t('requestFailed') }))
+      return
+    }
+    const available = result.note?.startsWith('Update available: ') === true
+    setUpdateAvailable(available)
+    setUpdateState(available ? result.note ?? t('updateUpToDate') : t('updateUpToDate'))
+  }, [runControl, t])
+
+  const onFactoryReset = useCallback(async (): Promise<void> => {
+    if (!resetConfirm) {
+      setResetConfirm(true)
+      return
+    }
+    setResetConfirm(false)
+    const result = await runControl({ action: 'factoryReset' })
+    if (result.ok) setUpdateState(t('factoryResetDone'))
+  }, [resetConfirm, runControl, t])
 
   const selectedAccount = activeRegion?.accounts.find(account => account.selected)
   const credits = selectedAccount?.credits
@@ -699,6 +946,10 @@ export function WorkBuddyPluginCard(props: WorkBuddyPluginCardProps): ReactEleme
     if (!open) wasOpen.current = false
   }, [open])
 
+  useEffect(() => {
+    if (controlKey !== undefined) void onCheckUpdate()
+  }, [controlKey, onCheckUpdate])
+
   return (
     <div style={cardStyle}>
       <button
@@ -707,14 +958,32 @@ export function WorkBuddyPluginCard(props: WorkBuddyPluginCardProps): ReactEleme
         aria-expanded={open}
         onClick={() => { setOpen(value => !value) }}
       >
-        <span style={headTextStyle}>
-          <span style={nameStyle}>{fixedRegion === 'cn' ? `${t('title')} · ${t('regionCn')}` : fixedRegion === 'global' ? `${t('title')} · ${t('regionGlobal')}` : t('title')}</span>
+           <span style={headTextStyle}>
+           <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+             <span style={nameStyle}>{fixedRegion === 'cn' ? `${t('title')} · ${t('regionCn')}` : fixedRegion === 'global' ? `${t('title')} · ${t('regionGlobal')}` : t('title')}</span>
+           </span>
           <span style={descriptionStyle}>{t('intro')}</span>
         </span>
         <ChevronDownOutline14 open={open} />
       </button>
 
-      {open
+       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap', padding: '0 14px 10px' }}>
+         <a href="https://github.com/Faide-cyber/dsh-workbuddy" target="_blank" rel="noreferrer" style={utilityLinkStyle}>{t('projectRepo')}</a>
+         {updateState === undefined ? null : <span style={modelRateStyle}>{updateState}</span>}
+         {updateAvailable ? <button type="button" style={toolbarButtonStyle} disabled={busy} onClick={() => { setUpdateConfirm(true) }}>{updateState === t('updating') ? t('updating') : t('checkUpdate')}</button> : null}
+         <button type="button" style={toolbarButtonStyle} disabled={busy} onClick={() => { void onFactoryReset() }}>{resetConfirm ? t('factoryResetConfirm') : t('factoryReset')}</button>
+       </div>
+       {updateConfirm
+         ? <div role="dialog" aria-live="polite" style={{ margin: '0 14px 10px', padding: 12, border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 8, background: 'var(--dsw-alias-bg-layer-1)' }}>
+             <p style={bodyStyle}>{t('updateConfirm')}</p>
+             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+               <button type="button" style={buttonStyle} onClick={() => { setUpdateConfirm(false) }}>{t('updateConfirmNo')}</button>
+               <button type="button" style={buttonStyle} disabled={busy} onClick={() => { void onUpdate() }}>{t('updateConfirmYes')}</button>
+             </div>
+           </div>
+         : null}
+
+       {open
         ? (
           <div style={cardBodyStyle}>
             {loading && status === undefined ? <p style={bodyStyle}>{t('loading')}</p> : null}
@@ -737,7 +1006,7 @@ export function WorkBuddyPluginCard(props: WorkBuddyPluginCardProps): ReactEleme
                         ))}
                       </div>
                      )}
-                  <div style={rowStyle}>
+                         <div style={rowStyle}>
                     <span style={statusStyle}>{waitingLogin ? t('connecting') : t('signedOut')}</span>
                     <span style={{ display: 'flex', gap: 8 }}>
                       <button type="button" style={buttonStyle} onClick={() => { void load(true) }} disabled={loading}>
@@ -751,9 +1020,16 @@ export function WorkBuddyPluginCard(props: WorkBuddyPluginCardProps): ReactEleme
                       >
                         {t('connect')}
                       </button>
-                    </span>
-                  </div>
+                           </span>
+                         </div>
                   <p style={bodyStyle}>{t('signedOutHint')}</p>
+                  {waitingLogin && loginUrl !== undefined
+                    ? (
+                      <p style={bodyStyle}>
+                        <a href={loginUrl} target="_blank" rel="noreferrer" style={loginLinkStyle}>{t('loginOpenManually')}</a>
+                      </p>
+                    )
+                    : null}
                   {desktopEncryptedFields.length === 0
                     ? null
                     : <p style={bodyStyle}>{t('desktopEncryptedHint', { fields: desktopEncryptedFields.join(', ') })}</p>}
@@ -865,6 +1141,20 @@ export function WorkBuddyPluginCard(props: WorkBuddyPluginCardProps): ReactEleme
                                         </div>
                                       : null}
                                     {account.credits === undefined ? null : <span style={modelRateStyle}>{t('creditsTotal', { total: formatCount(account.credits.total) })}</span>}
+                                    {(account.limits?.length ?? 0) === 0
+                                      ? null
+                                      : (
+                                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                                          <span style={accountMetaStyle}>{t('quotaLimitsHeading')}</span>
+                                          {(account.limits ?? []).map(limit => (
+                                            <span key={limit.model} style={quotaLabelStyle}>
+                                              <span>{limit.model}</span>
+                                              <span>{limit.kind === 'daily_model' ? t('quotaDailyShort') : limit.kind === 'model_busy' ? t('quotaBusyShort') : limit.kind === 'cycle_quota' ? t('quotaCycleShort') : limit.kind === 'credits_exhausted' ? t('quotaCreditsShort') : t('quotaUnknownShort')}</span>
+                                              <span style={accountMetaStyle}>{limit.resetAt === undefined ? formatTime(limit.observedAt) : `${formatTime(limit.observedAt)} → ${formatTime(limit.resetAt)}`}</span>
+                                            </span>
+                                          ))}
+                                        </div>
+                                      )}
                                     {connectivityFeedback[`${cardRegion}:${account.id}`] === undefined
                                       ? null
                                       : <span role="status" aria-live="polite" style={{ ...connectivityStyle, color: connectivityFeedback[`${cardRegion}:${account.id}`]!.state === 'error' ? 'var(--dsw-alias-state-error-primary)' : connectivityFeedback[`${cardRegion}:${account.id}`]!.state === 'ok' ? 'var(--dsw-alias-state-success-primary)' : 'var(--dsw-alias-label-secondary)' }}>
@@ -875,6 +1165,26 @@ export function WorkBuddyPluginCard(props: WorkBuddyPluginCardProps): ReactEleme
                                               : t('connectivityFailed', { message: connectivityFeedback[`${cardRegion}:${account.id}`]!.message ?? t('requestFailed') })}
                                           {connectivityFeedback[`${cardRegion}:${account.id}`]!.checkedAt === undefined ? '' : ` · ${t('connectivityCheckedAt', { time: formatTime(connectivityFeedback[`${cardRegion}:${account.id}`]!.checkedAt) })}`}
                                         </span>}
+                                   {/* Every account gets this row, whether or not it can check in:
+                                       international and education accounts keep the switch on the right
+                                       in the same position as the personal domestic ones. */}
+                                   {cardRegion === 'cn' && account.edition !== 'education'
+                                     ? null
+                                     : (
+                                       <div style={accountRowStyle}>
+                                         <span style={accountActionsStyle}>
+                                           <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+                                             <span>{t('quotaBackupAccount')}</span>
+                                             <Switch
+                                               checked={account.backup === true}
+                                               label={t('quotaBackupAccount')}
+                                               disabled={busy || controlKey === undefined}
+                                               onChange={enabled => { void runControl({ action: 'setAccountBackup', region: cardRegion, accountId: account.id, backup: enabled }) }}
+                                             />
+                                           </label>
+                                         </span>
+                                       </div>
+                                     )}
                                    {cardRegion === 'cn' && account.edition !== 'education'
                                      ? <div style={accountRowStyle}>
                                          <div style={accountTextStyle}>
@@ -929,21 +1239,60 @@ export function WorkBuddyPluginCard(props: WorkBuddyPluginCardProps): ReactEleme
                                              <span>{t('checkinSelected')}</span>
                                              <Switch checked={autoCheckinEnabled && account.checkinEnabled === true} label={t('checkinSelected')} {...autoCheckinEnabled ? {} : { title: t('checkinNeedsScript') }} disabled={busy || controlKey === undefined || !autoCheckinEnabled} onChange={enabled => { void runControl({ action: 'setCheckinEnabled', accountId: account.id, enabled }) }} />
                                            </label>
+                                           <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+                                             <span>{t('quotaBackupAccount')}</span>
+                                             <Switch checked={account.backup === true} label={t('quotaBackupAccount')} disabled={busy || controlKey === undefined} onChange={enabled => { void runControl({ action: 'setAccountBackup', region: cardRegion, accountId: account.id, backup: enabled }) }} />
+                                           </label>
                                          </span>
                                        </div>
                                      : null}
                                  </div>
                                ))}
 
-                             <div style={rowStyle}>
-                               
+                             <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                                <button type="button" style={buttonStyle} disabled={busy || controlKey === undefined} onClick={() => { void onConnect(cardRegion) }}>{t('addAccount')}</button>
+                               {/* Import sits beside the sign-in button: both add an
+                                   account, and the file path covers a sign-in that
+                                   already happened somewhere else. */}
+                               <button
+                                 type="button"
+                                 style={buttonStyle}
+                                 disabled={busy || controlKey === undefined}
+                                 onClick={() => { setImportReport(undefined); setImportOpen(true) }}
+                               >
+                                 {t('importAccounts')}
+                               </button>
                              </div>
+                             {importOpen
+                               ? (
+                                 <ImportAccountsDialog
+                                   region={cardRegion}
+                                   t={t}
+                                   busy={busy}
+                                   report={importReport}
+                                   onClose={() => { setImportOpen(false); setImportReport(undefined) }}
+                                   onSubmit={document => { void onImportAccounts(cardRegion, document) }}
+                                 />
+                               )
+                               : null}
                              <p style={modelRateStyle}>{t('refreshPolicyHint')}</p>
                              <div style={rowStyle}>
                                <label style={modelRateStyle}>{t('activeRefresh')} <input type="number" min={1} defaultValue={signedInStatus?.refreshPolicy?.activeMinutes ?? 15} onBlur={event => { void runControl({ action: 'setRefreshPolicy', activeMinutes: Number(event.currentTarget.value), inactiveMinutes: signedInStatus?.refreshPolicy?.inactiveMinutes ?? 60 }) }} style={numberInputStyle} /></label>
                                <label style={modelRateStyle}>{t('inactiveRefresh')} <input type="number" min={1} defaultValue={signedInStatus?.refreshPolicy?.inactiveMinutes ?? 60} onBlur={event => { void runControl({ action: 'setRefreshPolicy', activeMinutes: signedInStatus?.refreshPolicy?.activeMinutes ?? 15, inactiveMinutes: Number(event.currentTarget.value) }) }} style={numberInputStyle} /></label>
                              </div>
+                             <h4 style={sectionTitleStyle}>{t('quotaDisplayHeading')}</h4>
+                             <div style={rowStyle}>
+                               {(['bar', 'percent', 'off'] as const).map(mode => {
+                                 const active = (signedInStatus?.quotaDisplay ?? 'bar') === mode
+                                 return (
+                                   <label key={mode} style={{ ...modelRateStyle, display: 'flex', alignItems: 'center', gap: 6 }}>
+                                     <input type="radio" name="workbuddy-quota-display" checked={active} disabled={busy || controlKey === undefined} onChange={() => { void runControl({ action: 'setQuotaDisplay', mode }) }} />
+                                     {t(mode === 'bar' ? 'quotaDisplayBar' : mode === 'percent' ? 'quotaDisplayPercent' : 'quotaDisplayOff')}
+                                   </label>
+                                 )
+                               })}
+                             </div>
+                             <p style={modelRateStyle}>{t('quotaSeamlessHint')}</p>
                              </div>
                          )}
                          <h4 style={sectionTitleStyle}>{t('accountHeading')}</h4>
@@ -963,9 +1312,9 @@ export function WorkBuddyPluginCard(props: WorkBuddyPluginCardProps): ReactEleme
                             >
                               {t('signOutAll')}
                             </button>
-                          </span>
-                        </div>
-                        {displayExpiresAt === undefined
+                         </span>
+                         </div>
+                         {displayExpiresAt === undefined
                           ? null
                           : <p style={bodyStyle}>{t('accessTokenExpires', { time: formatTime(displayExpiresAt) })}</p>}
 

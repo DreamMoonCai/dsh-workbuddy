@@ -19,12 +19,13 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import { rm } from 'node:fs/promises'
 import z from '@deepseek-ai/schemastery'
 import type { SettingsNamespace } from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-attachment'
 import { WorkBuddyAccountStore, type WorkBuddyCredential } from './auth.ts'
 import { WorkBuddyCatalog, type WorkBuddyModelScope } from './catalog.ts'
-import { catalogRefreshDue, drawCatalogJitter, readCatalogSnapshot, writeCatalogSnapshot } from './catalog-cache.ts'
+import { catalogRefreshDue, drawCatalogJitter, readCatalogSnapshot, workBuddyCatalogPath, writeCatalogSnapshot } from './catalog-cache.ts'
 import { applyModelSwitchWrite } from './model-switches.ts'
 import { createWorkBuddyAdapter, declaredFixedEffort, WORKBUDDY_CN_DISPLAY_NAME, WORKBUDDY_CN_PROVIDER, WORKBUDDY_DISPLAY_NAME, WORKBUDDY_PROVIDER } from './adapter.ts'
 import { createWorkBuddyShim } from './shim.ts'
@@ -35,14 +36,16 @@ import { buildGrowthEvent, GROWTH_NIGHT_KINDS, growthTaskSpec, inGrowthNightWind
 import { createProviderRows, type ProviderRows } from './provider-rows.ts'
 import { registerWorkBuddyStatusRoute } from './web-status.ts'
 import { createControlKey, registerWorkBuddyControlRoute } from './control-route.ts'
+import { readAccountsDocument } from './import-accounts.ts'
 import { WorkBuddyOAuthLogin } from './oauth.ts'
 import type { WorkBuddyModelInfo } from './catalog.ts'
-import type { WorkBuddyWebProbeSection } from './status-paths.ts'
+import type { WorkBuddyLimitKind, WorkBuddyLimitObservation, WorkBuddyWebProbeSection } from './status-paths.ts'
 import { clearHostHeartbeat, writeHostHeartbeat } from './host-heartbeat.ts'
-import { readWorkBuddySettings, sanitizeSavedConfig, writeWorkBuddySettings } from './settings-file.ts'
+import { readWorkBuddySettings, sanitizeSavedConfig, workBuddySettingsPath, writeWorkBuddySettings } from './settings-file.ts'
 import { WORKBUDDY_VERSION } from './version.ts'
 import { SESSION_EXPIRED_MESSAGE, type CheckinFailure } from './display.ts'
 import { describeError } from './error-detail.ts'
+import { checkGitHubUpdate, updateFromGitHub } from './update.ts'
 
 export {
   WORKBUDDY_PROVIDER,
@@ -206,6 +209,14 @@ export interface Config {
    * card on loopback only. Never put LAN names into the loopback set.
    */
   allowedHosts?: string[]
+  /**
+   * Whether a refusal on the selected account may hand the request (and later
+   * ones) to a whitelisted account. Off by default: the switch changes which
+   * account a user's later requests go to, so it must be opted into.
+   */
+  autoSwitchOnLimit?: boolean
+  /** How the composer shows WorkBuddy quota: hidden, percent only, or the thin bar. */
+  quotaDisplay?: 'off' | 'percent' | 'bar'
 }
 
 export const Config: z<Config> = z.object({
@@ -229,6 +240,10 @@ export const Config: z<Config> = z.object({
     .description('Domestic models the model picker should not list (already-selected models keep working)'),
   allowedHosts: z.array(z.string()).default([])
     .description('Extra Host names for the plugin card when DSH Web is opened over LAN (empty = loopback only)'),
+  autoSwitchOnLimit: z.boolean().default(false)
+    .description('Switch to a whitelisted account when the selected one hits a daily model limit (off by default)'),
+  quotaDisplay: z.union([z.const('off'), z.const('percent'), z.const('bar')]).default('bar')
+    .description('How the composer shows WorkBuddy quota: off, percent, or the thin progress bar'),
 })
 
 /**
@@ -280,8 +295,80 @@ export function apply(ctx: Context, config: Config): void {
   }
   /** This process's share of the refresh jitter; drawn once so every region agrees. */
   const catalogJitterMs = drawCatalogJitter()
-  const shim = createWorkBuddyShim({ store, client, catalog, logger: ctx.logger, onModelUnavailable: () => refreshModels() })
-  const cnShim = createWorkBuddyShim({ store: cnStore, client, catalog: cnCatalog, logger: ctx.logger, onModelUnavailable: () => refreshModels() })
+  /** Record a refusal against the account that was on the wire. */
+  const observeLimit = (region: 'cn' | 'global') => (credential: Parameters<typeof client.fetchCredits>[0], model: string, limit: WorkBuddyLimitObservation): void => {
+    const target = region === 'cn' ? cnStore : store
+    target.observeLimit(credential, model, limit)
+  }
+
+  /**
+   * Pick the next whitelisted account that can take over the *same* request.
+   * Only used when the user opted into automatic switching; returns undefined
+   * when nothing else is signed in / whitelisted / healthy, so the shim returns
+   * the original refusal unchanged.
+   */
+  const resolveFailover = (region: 'cn' | 'global') => async (
+    model: string,
+    trigger: WorkBuddyLimitKind,
+    tried: readonly string[],
+  ): Promise<{ accountId: string; credential: WorkBuddyCredential } | undefined> => {
+    if (current().autoSwitchOnLimit !== true) return undefined
+    const target = region === 'cn' ? cnStore : store
+    const to = await target.findBackupFor(model, Date.now(), trigger, {
+      exclude: tried,
+      forSeamlessRetry: trigger !== 'credits_exhausted',
+    })
+    if (to === undefined) return undefined
+    try {
+      const credential = await target.resolveFor(to)
+      // A token that just rotated successfully proves the session is alive.
+      target.clearSessionDead(to)
+      return { accountId: to, credential }
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * A refused request was answered by a backup account. Make that account the
+   * active one so later requests go straight there, and give the card the one
+   * sentence it shows ("因 <model> 限额，已切到 <account>").
+   */
+  const onFailoverSuccess = (region: 'cn' | 'global') => async (
+    from: string | undefined,
+    to: string,
+    model: string,
+    trigger: WorkBuddyLimitKind,
+  ): Promise<void> => {
+    const target = region === 'cn' ? cnStore : store
+    autoSwitch.last = { region, model, from: from ?? to, to, at: Date.now(), kind: trigger }
+    await target.select(to)
+    ctx.logger.info(`dsh-workbuddy: seamless switch ${region} ${from ?? '?'} -> ${to} after ${model} was refused (${trigger})`)
+    // The new account may see a different catalog; re-read when possible.
+    try {
+      const credential = await target.resolve()
+      catalogFor(region).setUpstream(await client.fetchModels(credential))
+    } catch {
+      // A failed catalog read keeps the previous rows; selection still moved.
+    }
+    refreshModels()
+    void refreshCredits()
+  }
+
+  const shim = createWorkBuddyShim({
+    store, client, catalog, logger: ctx.logger,
+    onModelUnavailable: () => refreshModels(),
+    onLimitObserved: observeLimit('global'),
+    resolveFailover: resolveFailover('global'),
+    onFailoverSuccess: onFailoverSuccess('global'),
+  })
+  const cnShim = createWorkBuddyShim({
+    store: cnStore, client, catalog: cnCatalog, logger: ctx.logger,
+    onModelUnavailable: () => refreshModels(),
+    onLimitObserved: observeLimit('cn'),
+    resolveFailover: resolveFailover('cn'),
+    onFailoverSuccess: onFailoverSuccess('cn'),
+  })
   /**
    * Apply a card-driven config edit: in memory first, so the switch moves, then
    * to the file. A write failure propagates — the card renders it, and a silent
@@ -403,6 +490,13 @@ export function apply(ctx: Context, config: Config): void {
   const autoCheckinDone = new Map<string, string>()
   /** Last check-in failure per account, surfaced on the card and announced once. */
   const checkinErrors = new Map<string, CheckinFailure>()
+  /**
+   * The most recent automatic hand-over, so the card can explain a selection
+   * the user did not make. Recorded, never pushed into a session.
+   */
+  const autoSwitch = {
+    last: undefined as { region: 'cn' | 'global'; model: string; from: string; to: string; at: number; kind: WorkBuddyLimitKind } | undefined,
+  }
   const today = (): string => new Date().toLocaleDateString('en-CA')
 
   const delay = async (ms: number): Promise<void> => {
@@ -750,6 +844,9 @@ export function apply(ctx: Context, config: Config): void {
       },
       refreshPolicy,
       autoCheckin,
+      autoSwitchOnLimit: () => current().autoSwitchOnLimit === true,
+      quotaDisplay: () => current().quotaDisplay ?? 'bar',
+      lastAutoSwitch: () => autoSwitch.last,
       catalogRefresh: reason => refreshCatalogNow(reason),
       probe: () => probeSection(),
       controlKey,
@@ -854,6 +951,15 @@ export function apply(ctx: Context, config: Config): void {
       setAccountNote: async (region, accountId, note) => {
          return await storeFor(region).setNote(accountId, note)
        },
+      setAccountBackup: async (region, accountId, backup) => {
+        await storeFor(region).setBackup(accountId, backup)
+      },
+      setAutoSwitchOnLimit: async enabled => {
+        await persistConfigPatch({ autoSwitchOnLimit: enabled })
+      },
+      setQuotaDisplay: async mode => {
+        await persistConfigPatch({ quotaDisplay: mode })
+      },
        setCheckinEnabled: async (accountId, enabled) => {
         if (!(await cnStore.checkinSupported(accountId))) {
           await cnStore.setCheckinEnabled(accountId, false)
@@ -886,10 +992,54 @@ export function apply(ctx: Context, config: Config): void {
       setModelEnabled: async (model, enabled, region) => {
         await applyModelSwitches([model], enabled, region)
       },
-      setModelsEnabled: async (models, enabled, region) => {
-        await applyModelSwitches(models, enabled, region)
+       setModelsEnabled: async (models, enabled, region) => {
+         await applyModelSwitches(models, enabled, region)
+       },
+       factoryReset: async () => {
+         oauth.cancel()
+         cnOauth.cancel()
+         await store.logout()
+         await cnStore.logout()
+         await rm(workBuddySettingsPath(), { force: true })
+         await Promise.all([
+           rm(workBuddyCatalogPath('global'), { force: true }),
+           rm(workBuddyCatalogPath('cn'), { force: true }),
+         ])
+          for (const key of Object.keys(saved)) delete (saved as Record<string, unknown>)[key]
+          autoSwitch.last = undefined
+          catalog.setDisabled([])
+         cnCatalog.setDisabled([])
+         catalog.setScope('free')
+         cnCatalog.setScope('free')
+         void syncProviderRows()
+         refreshModels()
+       },
+       checkUpdate: checkGitHubUpdate,
+       update: updateFromGitHub,
+      importAccounts: async (region, document) => {
+        // Parsing is pure, so a malformed file costs no state change: nothing is
+        // written unless at least one row survived.
+        const parsed = readAccountsDocument(document, region)
+        const target = storeFor(region)
+        const written = parsed.accounts.length === 0
+          ? { added: [] as string[], updated: [] as string[] }
+          : await target.importCredentials(parsed.accounts.map(account => account.credential))
+        if (written.added.length > 0 || written.updated.length > 0) {
+          // Same follow-up as a fresh sign-in: the provider row exists before the
+          // picker reads the catalog, so an imported account is usable at once.
+          void syncProviderRows()
+          try {
+            const credential = await target.resolve()
+            catalogFor(region).setUpstream(await client.fetchModels(credential))
+          } catch {
+            // The import itself succeeded; an offline catalog is the next read's problem.
+          }
+          refreshModels()
+          if (region === 'cn') void refreshCredits()
+        }
+        return { ...written, rejected: parsed.rejected }
       },
-      connectivity: async (region, accountId) => {
+       connectivity: async (region, accountId) => {
         try {
           const target = storeFor(region)
           const credential = accountId === undefined ? await target.resolve() : await target.resolveFor(accountId)
@@ -915,15 +1065,7 @@ export function apply(ctx: Context, config: Config): void {
     void refreshCredits()
     void runAutoCheckin()
     void refreshCheckinStates()
-    // Catalog freshness rides this tick instead of a timer of its own: one place
-    // that decides "is it due", one place to reason about when we next touch the
-    // upstream. `catalogRefreshDue` reads the newest arrival from either region, so
-    // a manual refresh and the snapshot restored at boot both count.
-    const newest = [catalog.fetchedAtMs(), cnCatalog.fetchedAtMs()]
-      .filter((value): value is number => value !== undefined)
-    if (newest.length === 0 || newest.some(fetchedAt => catalogRefreshDue(fetchedAt, Date.now(), catalogJitterMs))) {
-      void refreshCatalogNow('timer')
-    }
+    void refreshCatalogNow('timer')
   }, 300_000)
   void refreshCredits()
   void refreshCheckinStates()
@@ -1038,6 +1180,8 @@ export function apply(ctx: Context, config: Config): void {
           ['cn', cnStore, cnCatalog],
         ] as const) {
           try {
+            // One warm region must not mask a region whose boot fetch failed.
+            if (reason === 'timer' && !catalogRefreshDue(targetCatalog.fetchedAtMs(), Date.now(), catalogJitterMs)) continue
             const credential = await targetStore.current()
             if (credential === undefined || stopped) continue
             const models = await client.fetchModels(credential)
@@ -1059,8 +1203,10 @@ export function apply(ctx: Context, config: Config): void {
         }
         if (!changed) return
         pruneDisabledModels()
+        await syncProviderRows()
         refreshModels()
-        await refreshCredits(true)
+        // The status route already forces credits after a manual catalog refresh.
+        if (reason !== 'manual') await refreshCredits(true)
       }
       void refreshCatalogNow('boot')
     })
