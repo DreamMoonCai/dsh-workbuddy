@@ -1,10 +1,28 @@
+/**
+ * WorkBuddy (international) models for DeepSeek Harness.
+ *
+ * Sign-in is browser OAuth (official CLI login) saved under `$DSH_HOME`, or the
+ * WorkBuddy international desktop app's auth file as a fallback.
+ *
+ * Registers the `workbuddy-ai` provider; streaming, tool calls, compaction, and
+ * permissions stay Harness-owned. The plugin exists because the overseas
+ * deployment differs from the domestic one in three ways that a
+ * domestically-configured route cannot absorb:
+ *
+ * 1. It signs in against `www.workbuddy.ai` (browser OAuth, or `workbuddy-desktop-ai.info`).
+ * 2. Its personal model catalog lives at `/v2/enterprises/...` — the domestic
+ *    `/console/...` path answers HTTP 500 there.
+ * 3. Two of its free models are absent from that catalog entirely and must be
+ *    added from the app's product configuration.
+ *
+ * @module dsh-workbuddy
+ */
+import { Context } from "@deepseek-ai/cordis";
 import z from "@deepseek-ai/schemastery";
+import { SettingsNamespace } from "@deepseek-ai/dsh-settings";
 import { ThinkingLevelMap } from "@earendil-works/pi-ai";
 import { PiAiAdapter } from "@deepseek-ai/dsh-llm-pi-ai";
-import { Context } from "@deepseek-ai/cordis";
-import { SettingsNamespace } from "@deepseek-ai/dsh-settings";
 import { AttachmentStore } from "@deepseek-ai/dsh-attachment";
-//#region src/daily-credits.d.ts
 /**
  * Per-account, per-local-day credit high-water marks.
  *
@@ -30,15 +48,13 @@ interface DailyCreditHigh {
   /** True when the day's first observation came well after midnight, so the mark is not the whole day's total. */
   sinceObservation: boolean;
 }
-//#endregion
-//#region src/status-paths.d.ts
 /**
  * Node-free constants and types shared by the Host and browser halves.
  *
  * @module dsh-workbuddy/status-paths
  */
 /** Plugin-owned status endpoint consumed by its browser half. */
-declare const WORKBUDDY_STATUS_PATH = "/plugins/dsh-workbuddy/status";
+export declare const WORKBUDDY_STATUS_PATH = "/plugins/dsh-workbuddy/status";
 /**
  * Plugin-owned control endpoint.
  *
@@ -47,7 +63,7 @@ declare const WORKBUDDY_STATUS_PATH = "/plugins/dsh-workbuddy/status";
  * not the same as authorizing a state-changing action. This route therefore also
  * requires the in-process key the browser half receives with the status document.
  */
-declare const WORKBUDDY_CONTROL_PATH = "/plugins/dsh-workbuddy/control";
+export declare const WORKBUDDY_CONTROL_PATH = "/plugins/dsh-workbuddy/control";
 /** Official WorkBuddy account editions surfaced by the auth document. */
 type WorkBuddyAccountEdition = 'personal' | 'education' | 'unknown';
 /** One model's recorded probe observation, as the card displays it. */
@@ -395,8 +411,6 @@ type WorkBuddyControlAction = {
 };
 /** Composer quota presentation; `off` hides the compact control entirely. */
 type WorkBuddyComposerQuotaDisplay = 'off' | 'percent' | 'bar';
-//#endregion
-//#region src/auth.d.ts
 /** Normalized WorkBuddy credential, timestamps in epoch milliseconds. */
 interface WorkBuddyCredential {
   accessToken: string;
@@ -440,26 +454,26 @@ interface WorkBuddyStoreOptions {
   refreshMarginMs?: number;
 }
 /** Basename of the plugin-owned credential copy inside the Harness home. */
-declare const WORKBUDDY_AUTH_FILENAME = ".workbuddy-ai-auth.json";
+export declare const WORKBUDDY_AUTH_FILENAME = ".workbuddy-ai-auth.json";
 /** Region-scoped plugin copy for domestic credentials. */
-declare const WORKBUDDY_CN_AUTH_FILENAME = ".workbuddy-cn-auth.json";
+export declare const WORKBUDDY_CN_AUTH_FILENAME = ".workbuddy-cn-auth.json";
 /** Env variable that overrides the desktop auth-file location. */
-declare const WORKBUDDY_AUTH_FILE_ENV = "WORKBUDDY_AUTH_FILE";
+export declare const WORKBUDDY_AUTH_FILE_ENV = "WORKBUDDY_AUTH_FILE";
 /** Domestic desktop path override. */
-declare const WORKBUDDY_CN_AUTH_FILE_ENV = "WORKBUDDY_CN_AUTH_FILE";
+export declare const WORKBUDDY_CN_AUTH_FILE_ENV = "WORKBUDDY_CN_AUTH_FILE";
 /** Domestic desktop auth basename. */
-declare const WORKBUDDY_CN_DESKTOP_AUTH_BASENAME = "workbuddy-desktop.info";
+export declare const WORKBUDDY_CN_DESKTOP_AUTH_BASENAME = "workbuddy-desktop.info";
 /**
  * Basename of the WorkBuddy **international** desktop auth document.
  *
  * The domestic build writes `workbuddy-desktop.info` in the same directory;
  * only the `.ai` suffix names the overseas sign-in this plugin is built for.
  */
-declare const WORKBUDDY_DESKTOP_AUTH_BASENAME = "workbuddy-desktop-ai.info";
+export declare const WORKBUDDY_DESKTOP_AUTH_BASENAME = "workbuddy-desktop-ai.info";
 /** Plugin-owned copy path inside the Harness home. */
-declare function workBuddyOwnAuthPath(): string;
+export declare function workBuddyOwnAuthPath(): string;
 /** Plugin-owned primary path for a region; global keeps the legacy filename. */
-declare function workBuddyRegionOwnAuthPath(region: WorkBuddyRegion): string;
+export declare function workBuddyRegionOwnAuthPath(region: WorkBuddyRegion): string;
 /**
  * Platform-default candidates for the WorkBuddy **international** desktop
  * app's auth file, in probe order. Windows probes both AppData roots: current
@@ -467,23 +481,23 @@ declare function workBuddyRegionOwnAuthPath(region: WorkBuddyRegion): string;
  * (Roaming). WSL probes those same Windows locations through its mounted
  * Windows profile before the native Linux location.
  */
-declare function defaultDesktopAuthCandidates(): string[];
+export declare function defaultDesktopAuthCandidates(): string[];
 /** First platform-default candidate; see {@link defaultDesktopAuthCandidates}. */
-declare function defaultDesktopAuthPath(): string | undefined;
+export declare function defaultDesktopAuthPath(): string | undefined;
 /** Normalize the official account `type` field without guessing from entitlements. */
-declare function normalizeAccountEdition(value: unknown): WorkBuddyAccountEdition | undefined;
+export declare function normalizeAccountEdition(value: unknown): WorkBuddyAccountEdition | undefined;
 interface WorkBuddyAuthIdentity {
   uid?: string;
   edition?: WorkBuddyAccountEdition;
 }
 /** Read token-free official account identity, including encrypted desktop auth files. */
-declare function parseWorkBuddyAuthIdentity(text: string): WorkBuddyAuthIdentity | undefined;
-declare function parseWorkBuddyAuth(text: string): WorkBuddyCredential | undefined;
+export declare function parseWorkBuddyAuthIdentity(text: string): WorkBuddyAuthIdentity | undefined;
+export declare function parseWorkBuddyAuth(text: string): WorkBuddyCredential | undefined;
 /**
  * Turn the official CLI `/v2/plugin/auth/token` payload into a credential.
  * Identity fields come from the access-token JWT; the desktop file is not used.
  */
-declare function credentialFromPluginToken(data: Record<string, unknown>, region?: WorkBuddyRegion): WorkBuddyCredential;
+export declare function credentialFromPluginToken(data: Record<string, unknown>, region?: WorkBuddyRegion): WorkBuddyCredential;
 /** Minimal store contract shared by legacy and multi-account stores. */
 interface WorkBuddyCredentialStoreLike {
   current(): Promise<WorkBuddyCredential | undefined>;
@@ -507,7 +521,7 @@ interface WorkBuddyCredentialStoreLike {
  * not-yet-expired token, so an unreachable refresh endpoint does not take down
  * a working session.
  */
-declare class WorkBuddyCredentialStore implements WorkBuddyCredentialStoreLike {
+export declare class WorkBuddyCredentialStore implements WorkBuddyCredentialStoreLike {
   private readonly refresh;
   private readonly refreshMarginMs;
   private readonly ownPath;
@@ -584,7 +598,7 @@ interface WorkBuddyCreditSnapshot {
  * version-1 shape for CLI/backward compatibility; additional accounts live in a
  * token-bearing sidecar owned by this plugin only.
  */
-declare class WorkBuddyAccountStore implements WorkBuddyCredentialStoreLike {
+export declare class WorkBuddyAccountStore implements WorkBuddyCredentialStoreLike {
   private readonly accountRefresh;
   private readonly accountRefreshMarginMs;
   private readonly region;
@@ -722,8 +736,6 @@ declare class WorkBuddyAccountStore implements WorkBuddyCredentialStoreLike {
   /** Existing logout semantics: remove all plugin-owned credentials, never desktop auth. */
   logout(): Promise<void>;
 }
-//#endregion
-//#region src/probe.d.ts
 /**
  * The canonical values a probe tests, in a fixed order.
  *
@@ -731,11 +743,11 @@ declare class WorkBuddyAccountStore implements WorkBuddyCredentialStoreLike {
  * by policy — disabling thinking is a separate capability the upstream must
  * declare through `canDisableThinking`, never something probing may infer.
  */
-declare const PROBE_EFFORT_CANDIDATES: readonly WorkBuddyEffort[];
+export declare const PROBE_EFFORT_CANDIDATES: readonly WorkBuddyEffort[];
 /** Sentinel generator; injectable so tests get deterministic values. */
 type SentinelFactory = () => string;
 /** Default sentinel: unmistakably non-canonical, different on every call. */
-declare function randomSentinel(): string;
+export declare function randomSentinel(): string;
 /**
  * One response as the probe sees it, split into the only distinctions the
  * attribution rule needs.
@@ -773,14 +785,12 @@ type ProbeOutcome = {
  * `options.candidates` exists so tests can shorten the sweep; production always
  * uses {@link PROBE_EFFORT_CANDIDATES}.
  */
-declare function probeModel(options: {
+export declare function probeModel(options: {
   send: ProbeSender;
   sentinel?: SentinelFactory;
   candidates?: readonly WorkBuddyEffort[];
   timeoutMs?: number;
 }): Promise<ProbeOutcome>;
-//#endregion
-//#region src/upstream.d.ts
 /** WorkBuddy region selected by the credential's login domain. */
 type WorkBuddyRegion = 'cn' | 'global';
 /** Upstream failure classes the shim maps onto distinct HTTP answers. */
@@ -900,7 +910,7 @@ interface WorkBuddyLimitFacts {
   /** Epoch ms the limit lifts, when the upstream named one. */
   resetAt?: number;
 }
-declare function normalizeCredits(credits: string | undefined): string | undefined;
+export declare function normalizeCredits(credits: string | undefined): string | undefined;
 /**
  * Whether a credits multiplier means "free".
  *
@@ -908,9 +918,9 @@ declare function normalizeCredits(credits: string | undefined): string | undefin
  * counts. An absent multiplier is *not* free: the upstream omits the field for
  * some rows and treating absence as free would advertise a paid model.
  */
-declare function isFreeCredits(credits: string | undefined): boolean;
+export declare function isFreeCredits(credits: string | undefined): boolean;
 /** Classify an upstream failure from its HTTP status and body excerpt. */
-declare function classifyUpstreamError(status: number, body: string): UpstreamErrorKind;
+export declare function classifyUpstreamError(status: number, body: string): UpstreamErrorKind;
 /**
  * Region for a login domain.
  *
@@ -920,7 +930,7 @@ declare function classifyUpstreamError(status: number, body: string): UpstreamEr
  * still routes domestic, because the `domain` field is the upstream's own
  * routing fact and second-guessing it would send a `.cn` token to `.ai`.
  */
-declare function regionOf(domain: string): WorkBuddyRegion;
+export declare function regionOf(domain: string): WorkBuddyRegion;
 /**
  * Normalize an OpenAI chat-completions body for the WorkBuddy upstream.
  *
@@ -955,7 +965,7 @@ declare function regionOf(domain: string): WorkBuddyRegion;
  * @param fixedEffort - the effort to force when the body has none, if any.
  * @returns the rewritten body, or the input unchanged when it is not a JSON object.
  */
-declare function prepareChatBody(source: string, fixedEffort?: string): string;
+export declare function prepareChatBody(source: string, fixedEffort?: string): string;
 /**
  * Same prompt, different bytes: break up every long stretch of characters.
  *
@@ -989,12 +999,12 @@ declare function prepareChatBody(source: string, fixedEffort?: string): string;
  * contents, and putting a line break in them would leak an odd separator back into
  * a file the model edits.
  */
-declare function separateTokenBoundaries(source: string): string;
+export declare function separateTokenBoundaries(source: string): string;
 /**
  * Upstream HTTP client. One instance serves the whole plugin; requests take the
  * credential explicitly so token refreshes apply on the next call.
  */
-declare class WorkBuddyUpstreamClient {
+export declare class WorkBuddyUpstreamClient {
   /** POST the chat endpoint; a successful answer is the raw SSE response. */
   chatStream(credential: WorkBuddyCredential, bodyJson: string, signal?: AbortSignal, sessionId?: string): Promise<WorkBuddyChatResult>;
   /** POST the token-refresh endpoint; the caller merges the outcome. */
@@ -1075,7 +1085,7 @@ interface WorkBuddyGrowthStatus {
  * Deliberately read-only: a `GET` here is what the card polls, and it must
  * never be the call that dispatches a trip.
  */
-declare function fetchGrowthStatus(credential: WorkBuddyCredential): Promise<WorkBuddyGrowthStatus>;
+export declare function fetchGrowthStatus(credential: WorkBuddyCredential): Promise<WorkBuddyGrowthStatus>;
 /**
  * What today's trip paid, read from the trip log.
  *
@@ -1087,7 +1097,7 @@ declare function fetchGrowthStatus(credential: WorkBuddyCredential): Promise<Wor
  * Returns `undefined` when there is no finished trip today, so the caller can
  * tell "not yet" apart from "paid zero".
  */
-declare function fetchGrowthRewardToday(credential: WorkBuddyCredential, day: string): Promise<number | undefined>;
+export declare function fetchGrowthRewardToday(credential: WorkBuddyCredential, day: string): Promise<number | undefined>;
 /**
  * Send the buddy on a trip, then claim whatever is already claimable.
  *
@@ -1101,13 +1111,11 @@ declare function fetchGrowthRewardToday(credential: WorkBuddyCredential, day: st
  * is used. It cannot mean "send no location" — the upstream answers that with
  * HTTP 400, which is what made this a silent no-op on the card.
  */
-declare function runGrowthTrip(credential: WorkBuddyCredential, locationId?: number): Promise<{
+export declare function runGrowthTrip(credential: WorkBuddyCredential, locationId?: number): Promise<{
   dispatched: boolean;
   claimed?: number;
   reason?: string;
 }>;
-//#endregion
-//#region src/catalog.d.ts
 /** One model entry the adapter exposes. */
 type WorkBuddyModelInfo = WorkBuddyUpstreamModel;
 /** How the catalog decides which models the picker may show. */
@@ -1129,7 +1137,7 @@ interface WorkBuddyCatalogOptions {
  * @param options - the active billing policy.
  * @returns the effective model list, upstream order preserved.
  */
-declare function composeCatalog(upstream: readonly WorkBuddyModelInfo[], options?: WorkBuddyCatalogOptions): readonly WorkBuddyModelInfo[];
+export declare function composeCatalog(upstream: readonly WorkBuddyModelInfo[], options?: WorkBuddyCatalogOptions): readonly WorkBuddyModelInfo[];
 /**
  * The plugin's live catalog.
  *
@@ -1137,7 +1145,7 @@ declare function composeCatalog(upstream: readonly WorkBuddyModelInfo[], options
  * "all models" without a restart; the adapter rebuilds its snapshot from
  * {@link current} on every read, so a change lands on the next request.
  */
-declare class WorkBuddyCatalog {
+export declare class WorkBuddyCatalog {
   private upstream;
   private scope;
   /**
@@ -1214,10 +1222,8 @@ declare class WorkBuddyCatalog {
   /** Display suffix for one row: the rate, then any promotional badges. */
   displaySuffix(id: string): string | undefined;
 }
-//#endregion
-//#region src/probe-store.d.ts
 /** Basename of the probe record inside the Harness home. */
-declare const WORKBUDDY_PROBE_FILENAME = ".workbuddy-ai-probe.json";
+export declare const WORKBUDDY_PROBE_FILENAME = ".workbuddy-ai-probe.json";
 /**
  * Whether the model's effort parameter is actually validated.
  *
@@ -1242,7 +1248,7 @@ interface WorkBuddyProbeRecord {
   pluginVersion: string;
 }
 /** Plugin-owned probe record path inside the Harness home. */
-declare function workBuddyProbePath(): string;
+export declare function workBuddyProbePath(): string;
 /**
  * Fingerprint the catalog fields a probe depends on.
  *
@@ -1251,7 +1257,7 @@ declare function workBuddyProbePath(): string;
  * deliberately includes the whole reasoning object so any change to the
  * declared shape re-probes.
  */
-declare function fingerprintModel(info: WorkBuddyModelInfo): string;
+export declare function fingerprintModel(info: WorkBuddyModelInfo): string;
 /** Options for {@link WorkBuddyProbeStore}. */
 interface WorkBuddyProbeStoreOptions {
   /** Explicit state-file path, overriding the `$DSH_HOME` default. */
@@ -1267,7 +1273,7 @@ interface WorkBuddyProbeStoreOptions {
  * The plugin's probe records: read once, written atomically, never trusted
  * across a fingerprint change or past the TTL.
  */
-declare class WorkBuddyProbeStore {
+export declare class WorkBuddyProbeStore {
   private readonly path;
   private readonly ttlMs;
   private readonly pluginVersion;
@@ -1301,8 +1307,6 @@ declare class WorkBuddyProbeStore {
    */
   private persist;
 }
-//#endregion
-//#region src/shim.d.ts
 /** Minimal logger surface the plugin context already provides. */
 interface ShimLogger {
   warn(...args: unknown[]): void;
@@ -1362,9 +1366,7 @@ interface WorkBuddyShimOptions {
  * Start the loopback endpoint. Requests carry the shim's own bearer; the
  * upstream credential comes from the store alone and never reaches the caller.
  */
-declare function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShim;
-//#endregion
-//#region src/adapter.d.ts
+export declare function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShim;
 /**
  * Provider route this bundle owns.
  *
@@ -1372,12 +1374,12 @@ declare function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddySh
  * mounted in one profile, and the LLM registry rejects a second adapter claiming
  * a route another already serves.
  */
-declare const WORKBUDDY_PROVIDER = "workbuddy-ai";
+export declare const WORKBUDDY_PROVIDER = "workbuddy-ai";
 /** Domestic route owned by this plugin; kept distinct from other WorkBuddy bundles. */
-declare const WORKBUDDY_CN_PROVIDER = "workbuddy-cn";
+export declare const WORKBUDDY_CN_PROVIDER = "workbuddy-cn";
 /** Display name shown by the model picker and configuration surfaces. */
-declare const WORKBUDDY_DISPLAY_NAME = "WorkBuddy 国际版";
-declare const WORKBUDDY_CN_DISPLAY_NAME = "WorkBuddy 国内版";
+export declare const WORKBUDDY_DISPLAY_NAME = "WorkBuddy 国际版";
+export declare const WORKBUDDY_CN_DISPLAY_NAME = "WorkBuddy 国内版";
 /** Constructor dependencies. */
 interface WorkBuddyAdapterOptions {
   shim: WorkBuddyShim;
@@ -1400,7 +1402,7 @@ interface WorkBuddyAdapter {
   /** Rebuild the adapter's provider snapshot; call after a catalog update. */
   invalidate: () => void;
 }
-declare function reasoningFields(info: WorkBuddyModelInfo, observed?: WorkBuddyProbeRecord): {
+export declare function reasoningFields(info: WorkBuddyModelInfo, observed?: WorkBuddyProbeRecord): {
   reasoning: boolean;
   thinkingLevelMap?: ThinkingLevelMap;
 };
@@ -1414,9 +1416,7 @@ declare function reasoningFields(info: WorkBuddyModelInfo, observed?: WorkBuddyP
  * package's public export surface, so hand-assembly is the only supported path
  * and every required field must be adopted here explicitly.
  */
-declare function createWorkBuddyAdapter(options: WorkBuddyAdapterOptions): WorkBuddyAdapter;
-//#endregion
-//#region src/probe-service.d.ts
+export declare function createWorkBuddyAdapter(options: WorkBuddyAdapterOptions): WorkBuddyAdapter;
 /** What the caller learns about a completed probe. */
 type WorkBuddyProbeStatus = {
   state: 'ok';
@@ -1443,7 +1443,7 @@ interface WorkBuddyProbeServiceOptions {
  * Serial probe runner. One instance is shared by the manual API and any
  * future automatic trigger, so the two can never overlap.
  */
-declare class WorkBuddyProbeService {
+export declare class WorkBuddyProbeService {
   private readonly options;
   private queue;
   private readonly pending;
@@ -1468,10 +1468,8 @@ declare class WorkBuddyProbeService {
    */
   probe(modelId: string, manualConsent?: boolean): Promise<WorkBuddyProbeStatus>;
 }
-//#endregion
-//#region src/oauth.d.ts
 /** Give up if the browser never finishes. */
-declare const LOGIN_TIMEOUT_MS: number;
+export declare const LOGIN_TIMEOUT_MS: number;
 /** Upstream client surface this helper needs. */
 type WorkBuddyOAuthClient = Pick<WorkBuddyUpstreamClient, 'startPluginLogin' | 'pollPluginToken'>;
 /** One poll tick: still waiting, or a credential ready to import. */
@@ -1484,7 +1482,7 @@ type WorkBuddyOAuthPoll = {
  * In-process CLI login. One instance per plugin; overlapping `start()` calls
  * replace the previous wait.
  */
-declare class WorkBuddyOAuthLogin {
+export declare class WorkBuddyOAuthLogin {
   private readonly client;
   private readonly open;
   private readonly region;
@@ -1503,8 +1501,6 @@ declare class WorkBuddyOAuthLogin {
   /** Drop an in-flight login without touching stored credentials. */
   cancel(): void;
 }
-//#endregion
-//#region src/fingerprints.d.ts
 /**
  * Rewrites for prompt text the WorkBuddy gateway fingerprints (HTTP 400
  * `code 11128`, "Illegal API invocation from an unapproved channel").
@@ -1549,7 +1545,7 @@ interface ContentFingerprint {
  * git-status line, Claude Code's identity sentence) are deliberately absent:
  * this plugin only ever sends DSH's prompt.
  */
-declare const CONTENT_FINGERPRINTS: readonly ContentFingerprint[];
+export declare const CONTENT_FINGERPRINTS: readonly ContentFingerprint[];
 /**
  * Reword known fingerprints in one piece of prompt text.
  *
@@ -1562,7 +1558,7 @@ declare const CONTENT_FINGERPRINTS: readonly ContentFingerprint[];
  * caller's policy; see {@link rewriteContentFingerprints} for the measured
  * answer.
  */
-declare function rewriteFingerprintsInText(text: string): string;
+export declare function rewriteFingerprintsInText(text: string): string;
 /**
  * Reword a message `content` value (a string or an array of parts).
  *
@@ -1570,9 +1566,7 @@ declare function rewriteFingerprintsInText(text: string): string;
  * returned as-is, and a content array is rebuilt only when at least one part
  * actually changed.
  */
-declare function rewriteFingerprintsInContent(content: unknown): unknown;
-//#endregion
-//#region src/host-heartbeat.d.ts
+export declare function rewriteFingerprintsInContent(content: unknown): unknown;
 /**
  * Host-side heartbeat: a small JSON file written under `$DSH_HOME` once the
  * `workbuddy-ai` provider is registered. The status CLI reads it to report
@@ -1586,7 +1580,7 @@ declare function rewriteFingerprintsInContent(content: unknown): unknown;
  * @module dsh-workbuddy/host-heartbeat
  */
 /** Basename of the host heartbeat file inside the Harness home. */
-declare const WORKBUDDY_HOST_HEARTBEAT_FILENAME = ".workbuddy-ai-host-heartbeat.json";
+export declare const WORKBUDDY_HOST_HEARTBEAT_FILENAME = ".workbuddy-ai-host-heartbeat.json";
 /** Package name stamped into the heartbeat, so readers can tell the two plugins apart. */
 declare const HEARTBEAT_PACKAGE = "dsh-workbuddy";
 /** Current on-disk heartbeat format; readers reject others. */
@@ -1602,11 +1596,11 @@ interface WorkBuddyHostHeartbeat {
   pid: number;
 }
 /** Absolute path of the host heartbeat file. */
-declare function workBuddyHostHeartbeatPath(): string;
+export declare function workBuddyHostHeartbeatPath(): string;
 /** Remove the heartbeat on plugin disposal so a stale file does not linger. */
-declare function clearHostHeartbeat(): Promise<void>;
+export declare function clearHostHeartbeat(): Promise<void>;
 /** Read and validate the heartbeat; returns `undefined` when absent or malformed. */
-declare function readHostHeartbeat(): Promise<WorkBuddyHostHeartbeat | undefined>;
+export declare function readHostHeartbeat(): Promise<WorkBuddyHostHeartbeat | undefined>;
 /**
  * Absolute start time (epoch ms) of the process holding `pid`, or `undefined`
  * when it cannot be determined (no such PID, platform lacks a readable source).
@@ -1620,7 +1614,7 @@ declare function readHostHeartbeat(): Promise<WorkBuddyHostHeartbeat | undefined
  * Failures return `undefined` so callers can fall back to plain PID liveness
  * rather than mis-report a running host as dead.
  */
-declare function processStartTimeMs(pid: number): number | undefined;
+export declare function processStartTimeMs(pid: number): number | undefined;
 /**
  * Whether the heartbeat's PID is still alive *and* still the same process that
  * registered it. A stale heartbeat (host crashed without clearing the file) is
@@ -1637,13 +1631,11 @@ declare function processStartTimeMs(pid: number): number | undefined;
  * produce a false "Host running". When the process start time cannot be read
  * (e.g. unsupported platform) the check degrades to plain PID liveness.
  */
-declare function isHeartbeatProcessAlive(heartbeat: WorkBuddyHostHeartbeat): boolean;
-//#endregion
-//#region src/index.d.ts
+export declare function isHeartbeatProcessAlive(heartbeat: WorkBuddyHostHeartbeat): boolean;
 /** Stable Cordis plugin name. */
-declare const name = "llm-workbuddy-ai";
+export declare const name = "llm-workbuddy-ai";
 /** The model registry required before the provider can register. */
-declare const inject: string[];
+export declare const inject: string[];
 /**
  * Settings namespace owning the configuration card.
  *
@@ -1651,9 +1643,9 @@ declare const inject: string[];
  * rather than at runtime. The cast is applied once here so the public constant
  * carries the seam's type without pulling the brand helper into this package.
  */
-declare const WORKBUDDY_SETTINGS_NS: SettingsNamespace;
+export declare const WORKBUDDY_SETTINGS_NS: SettingsNamespace;
 /** Plugin configuration. */
-interface Config {
+export interface Config {
   /** Explicit international WorkBuddy desktop auth-file path. */
   authFile?: string;
   /** Explicit domestic WorkBuddy desktop auth-file path. */
@@ -1700,13 +1692,12 @@ interface Config {
   /** How the composer shows WorkBuddy quota: hidden, percent only, or the thin bar. */
   quotaDisplay?: 'off' | 'percent' | 'bar';
 }
-declare const Config: z<Config>;
+export declare const Config: z<Config>;
 /**
  * Start the loopback endpoint, register the `workbuddy-ai` provider, and refresh
  * the model catalog from the upstream once credentials allow it. The list is
  * empty until a region answers: both regions are priced from their own live
  * catalog, so there is no local list to fall back to.
  */
-declare function apply(ctx: Context, config: Config): void;
-//#endregion
-export { CONTENT_FINGERPRINTS, Config, type ContentFingerprint, LOGIN_TIMEOUT_MS, PROBE_EFFORT_CANDIDATES, type ProbeAttempt, type ProbeOutcome, type ProbeSender, type UpstreamErrorKind, WORKBUDDY_AUTH_FILENAME, WORKBUDDY_AUTH_FILE_ENV, WORKBUDDY_CN_AUTH_FILENAME, WORKBUDDY_CN_AUTH_FILE_ENV, WORKBUDDY_CN_DESKTOP_AUTH_BASENAME, WORKBUDDY_CN_DISPLAY_NAME, WORKBUDDY_CN_PROVIDER, WORKBUDDY_CONTROL_PATH, WORKBUDDY_DESKTOP_AUTH_BASENAME, WORKBUDDY_DISPLAY_NAME, WORKBUDDY_HOST_HEARTBEAT_FILENAME, WORKBUDDY_PROBE_FILENAME, WORKBUDDY_PROVIDER, WORKBUDDY_SETTINGS_NS, WORKBUDDY_STATUS_PATH, type WorkBuddyAccountEdition, WorkBuddyAccountStore, type WorkBuddyAccountSummary, type WorkBuddyAdapter, type WorkBuddyAuthIdentity, type WorkBuddyAuthStatus, WorkBuddyCatalog, type WorkBuddyChatResult, type WorkBuddyControlAction, type WorkBuddyCredential, WorkBuddyCredentialStore, type WorkBuddyCredentialStoreLike, type WorkBuddyCredits, type WorkBuddyEffort, type WorkBuddyGrowthStatus, type WorkBuddyHostHeartbeat, type WorkBuddyModelBilling, type WorkBuddyModelInfo, type WorkBuddyModelReasoning, type WorkBuddyModelScope, WorkBuddyOAuthLogin, type WorkBuddyProbeRecord, WorkBuddyProbeService, type WorkBuddyProbeStatus, WorkBuddyProbeStore, type WorkBuddyProbeValidation, type WorkBuddyRefreshOutcome, type WorkBuddyRegion, type WorkBuddyShim, WorkBuddyUpstreamClient, type WorkBuddyUpstreamModel, type WorkBuddyWebAccount, type WorkBuddyWebCheckin, type WorkBuddyWebModelBadge, type WorkBuddyWebProbeModel, type WorkBuddyWebProbeSection, type WorkBuddyWebRegion, type WorkBuddyWebStatus, apply, classifyUpstreamError, clearHostHeartbeat, composeCatalog, createWorkBuddyAdapter, createWorkBuddyShim, credentialFromPluginToken, defaultDesktopAuthCandidates, defaultDesktopAuthPath, fetchGrowthRewardToday, fetchGrowthStatus, fingerprintModel, inject, isFreeCredits, isHeartbeatProcessAlive, name, normalizeAccountEdition, normalizeCredits, parseWorkBuddyAuth, parseWorkBuddyAuthIdentity, prepareChatBody, probeModel, processStartTimeMs, randomSentinel, readHostHeartbeat, reasoningFields, regionOf, rewriteFingerprintsInContent, rewriteFingerprintsInText, runGrowthTrip, separateTokenBoundaries, workBuddyHostHeartbeatPath, workBuddyOwnAuthPath, workBuddyProbePath, workBuddyRegionOwnAuthPath };
+export declare function apply(ctx: Context, config: Config): void;
+export type { ContentFingerprint, ProbeAttempt, ProbeOutcome, ProbeSender, UpstreamErrorKind, WorkBuddyAccountEdition, WorkBuddyAccountSummary, WorkBuddyAdapter, WorkBuddyAuthIdentity, WorkBuddyAuthStatus, WorkBuddyChatResult, WorkBuddyControlAction, WorkBuddyCredential, WorkBuddyCredentialStoreLike, WorkBuddyCredits, WorkBuddyEffort, WorkBuddyGrowthStatus, WorkBuddyHostHeartbeat, WorkBuddyModelBilling, WorkBuddyModelInfo, WorkBuddyModelReasoning, WorkBuddyModelScope, WorkBuddyProbeRecord, WorkBuddyProbeStatus, WorkBuddyProbeValidation, WorkBuddyRefreshOutcome, WorkBuddyRegion, WorkBuddyShim, WorkBuddyUpstreamModel, WorkBuddyWebAccount, WorkBuddyWebCheckin, WorkBuddyWebModelBadge, WorkBuddyWebProbeModel, WorkBuddyWebProbeSection, WorkBuddyWebRegion, WorkBuddyWebStatus };
